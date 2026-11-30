@@ -127,7 +127,7 @@ claude plugin test                                            # тесты из 
 node --experimental-strip-types scripts/render-screens.ts     # перерисовать img/ (Node 22.6+, Chrome)
 ```
 
-Чтобы рабочая копия грузилась в каждой сессии, добавьте в `env` файла `~/.claude/settings.json` переменную `CLAUDE_CODE_PLUGIN_DIRS` с абсолютным путём к папке. Для Desktop-приложения нужна ещё `CLAUDE_CODE_PLUGIN_DIR_WATCH=1`. Это тот же `--plugin-dir`, только постоянный: Anthropic советует разрабатывать на папке, а не на установленной копии. Мод появится в `claude plugin list` как `loopline@inline`; правки подхватываются сами. Установленная из marketplace копия тогда не загружается: рабочая копия тихо заменяет её, а `claude plugin list` по-прежнему показывает её включённой.
+Чтобы рабочая копия грузилась в каждой сессии, добавьте в `env` файла `~/.claude/settings.json` переменную `CLAUDE_CODE_PLUGIN_DIRS` с абсолютным путём к папке. Для Desktop-приложения нужна ещё `CLAUDE_CODE_PLUGIN_DIR_WATCH=1`. Это тот же `--plugin-dir`, только постоянный: Anthropic советует разрабатывать на папке, а не на установленной копии. Мод появится в `claude plugin list` как `loopline@inline`; правки подхватываются сами. Установленная из marketplace копия тогда не загружается: рабочая копия тихо заменяет её, а `claude plugin list` показывает её включённой.
 
 Публикация: поднимите `version` в `.claude-plugin/plugin.json` и запушьте в `main`. Установленные копии кэшируются по версии, без нового номера пользователи обновление не получат, а с ним получат его после `claude plugin update` или автообновлением, если включили его.
 
