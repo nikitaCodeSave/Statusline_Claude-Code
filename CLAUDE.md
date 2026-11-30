@@ -42,7 +42,7 @@ loopline следует за новейшим релизом Claude Code: API и
 ## Commands
 
 ```bash
-claude plugin validate .   # ожидаемые предупреждения: этот файл в корне плагина; ICON_MISSING среди проверок каталога плагинов
+claude plugin validate .   # ожидаемые предупреждения: этот файл в корне плагина; «not type-checked: the check ended without an answer» под processWrapper мейнтейнера; ICON_MISSING среди проверок каталога плагинов
 claude plugin test         # tests/; падает под processWrapper мейнтейнера, поэтому вместо него — проверка в живой сессии (Подводные камни)
 node --experimental-strip-types scripts/render-screens.ts   # перерисовывает img/
 ```
