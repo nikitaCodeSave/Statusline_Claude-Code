@@ -82,13 +82,6 @@ claude plugin install loopline@nikitacodesave
 
 Если сессия уже открыта, выполните в ней `/reload-plugins`. Проверка: `/plugin` показывает строку `1 mod active · loopline`.
 
-### Переход со старого statusline
-
-Раньше этот репозиторий был командным статус-лайном (`statusline.js` и `statusline-subagent.js`). Мод его заменяет; если оставить оба, информация будет дублироваться.
-
-1. Удалите ключи `statusLine` и `subagentStatusLine` из `~/.claude/settings.json`.
-2. Удалите `~/.claude/statusline.js` и `~/.claude/statusline-subagent.js`.
-
 ### Настройка
 
 | Параметр | По умолчанию | Что делает |
