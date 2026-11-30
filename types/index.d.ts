@@ -12,6 +12,8 @@ export type LooplineUsage = {
   ctxWindow: number
   ctxPercent?: number
   usd?: number
+  /** `usd` includes a model with no known price, priced at another model's rates. */
+  hasUnknownPrice?: true
   limits: LooplineLimit[]
 }
 
@@ -19,7 +21,7 @@ export type LooplineIdentity = {
   model: string | null
   effort: string | null
   branch: string | null
-  /** Commits the branch is ahead of its upstream; 0 without one. */
+  /** Commits HEAD has that no remote-tracking ref holds; 0 in a repository without a remote. */
   ahead: number
   /** Changed and untracked files in the working tree. */
   dirty: number
@@ -41,18 +43,12 @@ export type LooplineTurn = {
 /** A prompt-cache TTL as Claude Code's settings spell it. */
 export type LooplineCacheTtl = '5m' | '1h'
 
-export type LooplineAgents = {
-  active: number
-  total: number
-}
-
 declare module 'claude-code' {
   interface PluginState {
     loopline: {
       usage: LooplineUsage | null
       identity: LooplineIdentity
       turn: LooplineTurn | null
-      agents: LooplineAgents
       warning: string | null
       /** Context tokens the last main-loop turn added (negative after a compaction). */
       ctxDelta: number | null

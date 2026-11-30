@@ -56,7 +56,6 @@ const CALM: BandView = {
   cacheTtl: null,
   compactions: 0,
   compactAt: 967_000,
-  agents: { active: 0, total: 0 },
   warning: null,
   now: NOW,
   width: COLUMNS,
@@ -81,7 +80,7 @@ const EDITING: BandView = {
 }
 
 const TURN = { id: 't', startedAt: NOW - 134_000, tools: 23, edits: 5, files: 3 }
-const WORKING: BandView = { ...EDITING, turn: TURN, agents: { active: 2, total: 2 } }
+const WORKING: BandView = { ...EDITING, turn: TURN }
 
 type Row = { segs: Seg[]; mark?: boolean } | { caption: string } | { blank: true }
 
@@ -103,7 +102,7 @@ const SCENARIOS: { caption: string; rows: Row[] }[] = [
   { caption: 'Спокойная сессия на подписке: чистое дерево, кэш тёплый ещё 58 минут', rows: band(CALM) },
   { caption: 'Незапушенные коммиты (↑), незакоммиченные правки (+строки −строки, файлы) и прирост контекста за ход', rows: band(EDITING) },
   {
-    caption: 'Claude работает: счётчики хода дописаны в спиннер, в работе два фоновых агента',
+    caption: 'Claude работает: счётчики хода дописаны в спиннер',
     rows: [spinnerRow(WORKING, 'Flambéing', '(2m 14s, 12.4k tokens)'), { blank: true }, ...band(WORKING)],
   },
   {
@@ -131,7 +130,7 @@ const SCENARIOS: { caption: string; rows: Row[] }[] = [
     }),
   },
   {
-    caption: 'Перерыв больше часа: кэш остыл, следующий запрос заново запишет весь контекст',
+    caption: 'Перерыв больше часа: кэш остыл, следующий запрос запишет контекст в кэш заново',
     rows: band({ ...EDITING, usage: { ...EDITING.usage!, startedAt: NOW - 2 * HOUR - 10 * MIN }, cacheAt: NOW - 75 * MIN }),
   },
   {

@@ -1,9 +1,12 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { AgentInfo, ContextWindowSource, On, ProcessRunResult, SessionMeasureInput, SessionUsage, TurnUsage } from 'claude-code'
+import type { ContextWindowSource, On, ProcessRunResult, RenderSurface, SessionMeasureInput, SessionUsage, TurnUsage } from 'claude-code'
 
 const NOW = Date.parse('2026-10-06T12:00:00Z')
 const SURFACES = ['terminal', 'desktop'] as const
+// The transcript's row for one compaction of the main conversation.
+const ROW = '{"type":"system","subtype":"compact_boundary"}\n'
+const LINE = '{"type":"user","message":"go"}\n'
 
 const BAND = {
   plugin: 'loopline',
@@ -16,18 +19,23 @@ function ran(stdout: string, exitCode = 0): ProcessRunResult {
 }
 
 /** Answers every host call the mod makes; `npm test` fails as a tool call. */
-function host(on: On, agents: AgentInfo[] = []) {
-  // Session s1 runs in /home/u/shop; its transcript holds `compactions` boundary rows.
-  const transcript = { id: 's1', root: '/home/u/shop', path: '/home/u/.claude/projects/-home-u-shop/s1.jsonl', size: 4_096, compactions: 0 }
-  mock.env(on, { HOME: '/home/u' })
+function host(on: On) {
+  // Session s1's transcript: its path, as `$.session.info()` names it, and its text (ASCII, so a byte a character).
+  const transcript = { id: 's1', path: '/home/u/.claude/projects/-home-u-shop/s1.jsonl', text: LINE }
+  mock.env(on, {})
   on('session.id', () => ({ value: transcript.id }))
-  on('session.root', () => ({ value: transcript.root }))
-  on('session.turns', () => ({ value: 3 }))
-  on('fs.exists', ($, e) => ({ value: e.path === transcript.path }))
-  on('fs.list', () => ({
-    value: ['-home-u-shop', '-home-u-old'].map(name => ({ name, kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false })),
-  }))
-  on('fs.stat', () => ({ value: { kind: 'file' as const, size: transcript.size, mtimeMs: NOW, isLink: false } }))
+  on('session.info', () => ({ value: { transcriptPath: transcript.path } as never }))
+  on('fs.stat', ($, e) => (e.path === transcript.path
+    ? { value: { kind: 'file' as const, size: transcript.text.length, mtimeMs: NOW, isLink: false } }
+    : { deny: 'ENOENT' }))
+  const reads: { offset: number; length: number }[] = []
+  on('fs.read', ($, e) => {
+    if (e.path !== transcript.path) return { deny: 'ENOENT' }
+    const offset = e.offset ?? 0
+    const length = e.length ?? transcript.text.length - offset
+    reads.push({ offset, length })
+    return { value: transcript.text.slice(offset, offset + length) }
+  })
   const usage: { value: SessionUsage } = {
     value: {
       startedAt: NOW - 10 * 60_000,
@@ -36,18 +44,25 @@ function host(on: On, agents: AgentInfo[] = []) {
       cost: { usd: 0.25 },
     },
   }
-  const seen = { toasts: [] as string[], commands: [] as string[] }
-  // The branch line `git status --branch` prints first: the upstream, and how far ahead of it.
-  const git = { head: '## feature/loop...origin/feature/loop' }
+  const seen = { toasts: [] as string[], commands: [] as string[], runs: 0 }
+  // The repository: the branch (empty when detached), its remotes, and how many commits no remote holds.
+  const git = { branch: 'feature/loop', remotes: 'origin\n', unpushed: 0 }
+  // Every command the mod may run, exactly; any other lands in `seen.commands`. None of them asks git
+  // for an upstream, so a branch has the same `↑N` with one or without.
+  const answers: Readonly<Record<string, () => ProcessRunResult>> = {
+    'git branch --show-current': () => ran(`${git.branch}\n`),
+    'git rev-parse --short HEAD': () => ran('abc1234\n'),
+    'git status --porcelain': () => ran(' M hooks/a.ts\n?? notes.md\n'),
+    'git diff HEAD --shortstat': () => ran(' 1 file changed, 12 insertions(+), 3 deletions(-)\n'),
+    'git remote': () => ran(git.remotes),
+    'git rev-list --count HEAD --not --remotes': () => ran(`${git.unpushed}\n`),
+  }
   on('process.run', ($, e) => {
-    const [cmd, sub] = e.argv
-    if (cmd === 'git' && sub === 'branch') return { value: ran('feature/loop\n') }
-    if (cmd === 'git' && sub === 'status') return { value: ran(`${git.head}\n M hooks/a.ts\n?? notes.md\n`) }
-    if (cmd === 'git' && sub === 'diff') return { value: ran(' 1 file changed, 12 insertions(+), 3 deletions(-)\n') }
-    if (cmd === 'grep' && e.argv.at(-1) === transcript.path) {
-      return { value: ran(`${transcript.compactions}\n`, transcript.compactions > 0 ? 0 : 1) }
-    }
-    seen.commands.push(e.argv.join(' '))
+    seen.runs++
+    const command = e.argv.join(' ')
+    const answer = answers[command]
+    if (answer !== undefined) return { value: answer() }
+    seen.commands.push(command)
     return { value: ran('', 1) }
   })
   on('ui.toast', ($, e) => {
@@ -68,8 +83,7 @@ function host(on: On, agents: AgentInfo[] = []) {
         },
   }))
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
-  on('settings.read', () => ({ value: { effortLevel: 'xhigh' } }))
-  on('agent.list', () => ({ value: agents }))
+  on('settings.read', () => ({ value: undefined }))
   // Beneath the mod, the model: each request is answered at once, reporting `answer.usage`.
   const answer: { usage: TurnUsage | null } = {
     usage: { model: 'claude-opus-5-5', input_tokens: 900, output_tokens: 300, cache_read_input_tokens: 48_000, cache_creation_input_tokens: 2_000 },
@@ -85,7 +99,7 @@ function host(on: On, agents: AgentInfo[] = []) {
     const { Text } = $.ui.resolve(e)
     return Text({ children: [e.props.word + e.props.suffix] })
   })
-  return { usage, seen, compactAt, transcript, answer, git }
+  return { usage, seen, compactAt, transcript, reads, answer, git }
 }
 
 const SPINNER = { plugin: 'loopline', component: 'Spinner', props: { word: 'Thinking', message: null, suffix: '…', mode: 'tool-use' } } as const
@@ -103,6 +117,13 @@ async function request($: Engine, model = 'claude-opus-5-5', effort: 'high' | 'x
 
 async function edit($: Engine, file: string) {
   await $.tool.call({ tool: 'Edit', file_path: `/home/u/shop/${file}`, old_string: 'a', new_string: 'b', replace_all: false })
+}
+
+async function bandHas($: Engine, pattern: RegExp, surface: RenderSurface = 'terminal') {
+  const band = await $.ui.mount({ ...BAND, surface })
+  const found = await band.find({ text: pattern })
+  await band.unmount()
+  return found
 }
 
 describe('a turn in the agent loop', () => {
@@ -125,7 +146,8 @@ describe('a turn in the agent loop', () => {
       const band = await $.ui.mount({ ...BAND, surface })
       expect(await band.find({ text: /⟳/ })).toBeUndefined()
       expect(await band.find({ text: /⚠ npm test failed 3× in a row/ })).toBeDefined()
-      expect(await band.find({ text: /feature\/loop \+12 −3 \(2\) · Opus5\.5 xhigh/ })).toBeDefined()
+      // Before the first request there is no effort to show.
+      expect(await band.find({ text: /feature\/loop \+12 −3 \(2\) · Opus5\.5  │/ })).toBeDefined()
       expect(await band.find({ text: /cache/ })).toBeUndefined()
       await band.unmount()
     }
@@ -137,15 +159,12 @@ describe('a turn in the agent loop', () => {
     const idle = await $.ui.mount({ ...SPINNER, surface: 'terminal', requestId: 'main' })
     expect(await idle.find({ text: 'Thinking…' })).toBeDefined()
     await idle.unmount()
-    let band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-    expect(await band.find({ text: /ctx .*31% \+12k/ })).toBeDefined()
-    expect(await band.find({ text: /cache 60m/ })).toBeDefined()
-    await band.unmount()
+    expect(await bandHas($, /ctx .*31% \+12k/)).toBeDefined()
+    expect(await bandHas($, /cache 60m/)).toBeDefined()
 
     await clock.advance(61 * 60_000)
-    band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-    expect(await band.find({ text: /cache cold/ })).toBeDefined()
-    expect(await band.find({ text: /⏱ 1h12m/ })).toBeDefined()
+    expect(await bandHas($, /cache cold/)).toBeDefined()
+    expect(await bandHas($, /⏱ 1h12m/)).toBeDefined()
     expect(seen.commands).toEqual([])
   })
 
@@ -158,13 +177,12 @@ describe('a turn in the agent loop', () => {
     expect(seen.toasts.filter(t => t.includes('npm test failed'))).toHaveLength(1)
     await $.turn.complete({ answer: 'done', durationMs: 600_000, isAborted: false, turnId: 't1', reason: 'answer' })
     await $.turn.start({ text: 'next', turnId: 't2' })
-    const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-    expect(await band.find({ text: /⚠ npm test failed/ })).toBeUndefined()
+    expect(await bandHas($, /⚠ npm test failed/)).toBeUndefined()
   })
 
   test("a subagent's turn starting mid-turn leaves the main turn's counts, growth and streaks alone", async ($, on) => {
     mock.clock(on, { now: NOW })
-    const { usage, seen } = host(on, [{ id: 'a1', description: 'explore', type: 'Explore', status: 'running' }])
+    const { usage, seen } = host(on)
     await start($)
     await $.turn.start({ text: 'make the tests pass', turnId: 't1' })
     await edit($, 'a.ts')
@@ -181,18 +199,16 @@ describe('a turn in the agent loop', () => {
 
     usage.value = { ...usage.value, context: { window: 200_000, tokens: 62_000, percent: 31 } }
     await $.turn.complete({ answer: 'done', durationMs: 80_000, isAborted: false, turnId: 't1', reason: 'answer' })
-    const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-    expect(await band.find({ text: /ctx .*31% \+12k/ })).toBeDefined()
+    expect(await bandHas($, /ctx .*31% \+12k/)).toBeDefined()
   })
 
-  test('the model and effort a request actually used replace the configured ones', async ($, on) => {
+  test('the model and effort come from the last request', async ($, on) => {
     mock.clock(on, { now: NOW })
     host(on)
     await start($)
     await request($, 'claude-sonnet-5-5', 'high')
-    const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-    expect(await band.find({ text: /Sonnet5\.5 high/ })).toBeDefined()
-    expect(await band.find({ text: /cache 60m/ })).toBeDefined()
+    expect(await bandHas($, /Sonnet5\.5 high/)).toBeDefined()
+    expect(await bandHas($, /cache 60m/)).toBeDefined()
   })
 
   test('a response that reports no cache tokens stops the cache clock', async ($, on) => {
@@ -202,18 +218,27 @@ describe('a turn in the agent loop', () => {
     await request($)
     answer.usage = { model: 'claude-opus-5-5', input_tokens: 50_000, output_tokens: 300, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
     await request($)
-    const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-    expect(await band.find({ text: /cache/ })).toBeUndefined()
+    expect(await bandHas($, /cache/)).toBeUndefined()
+  })
+
+  test('the band holds no background agents: Claude Code shows them itself', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    host(on)
+    await start($)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await $.turn.start({ text: 'explore', turnId: 'a1-t1', agentId: 'a1' })
+    expect(await bandHas($, /⧉|agent/)).toBeUndefined()
   })
 })
 
 describe('the spinner', () => {
   test("a subagent's spinner keeps its own suffix", async ($, on) => {
     mock.clock(on, { now: NOW })
-    host(on, [{ id: 'a1', description: 'explore', type: 'Explore', status: 'running' }])
+    host(on)
     await start($)
     await $.turn.start({ text: 'go', turnId: 't1' })
     await edit($, 'a.ts')
+    await $.turn.start({ text: 'explore', turnId: 'a1-t1', agentId: 'a1' })
     const sub = await $.ui.mount({ ...SPINNER, surface: 'terminal', requestId: 'a1' })
     expect(await sub.find({ text: 'Thinking…' })).toBeDefined()
     await sub.unmount()
@@ -223,33 +248,39 @@ describe('the spinner', () => {
 })
 
 describe('the branch', () => {
-  test('commits ahead of the upstream show by it until a push; a gone, missing or detached upstream shows none', async ($, on) => {
+  test('commits no remote holds show by it until a push, whatever its upstream', async ($, on) => {
     const clock = mock.clock(on, { now: NOW })
-    const { git } = host(on)
-    const ahead = '## feature/loop...origin/feature/loop [ahead 2, behind 5]'
-    const shows = async (pattern: RegExp) => {
-      const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-      const found = await band.find({ text: pattern })
-      await band.unmount()
-      return found
-    }
-    git.head = ahead
+    const { git, seen } = host(on)
+    git.unpushed = 2
     await start($)
-    expect(await shows(/feature\/loop ↑2 \+12 −3 \(2\) · Opus5\.5/)).toBeDefined()
+    expect(await bandHas($, /feature\/loop ↑2 \+12 −3 \(2\) · Opus5\.5/)).toBeDefined()
 
-    git.head = '## feature/loop...origin/feature/loop'
+    git.unpushed = 0
     await clock.advance(3_000)
     await $.tool.call({ tool: 'Bash', command: 'git push' })
-    expect(await shows(/feature\/loop \+12 −3 \(2\) · Opus5\.5/)).toBeDefined()
+    expect(await bandHas($, /feature\/loop \+12 −3 \(2\) · Opus5\.5/)).toBeDefined()
+    // No command named the branch's upstream: the host answers only the ones above.
+    expect(seen.commands).toEqual([])
+  })
 
-    for (const head of ['## feature/loop...origin/feature/loop [gone]', '## feature/loop', '## HEAD (no branch)']) {
-      git.head = ahead
-      await clock.advance(20_000)
-      expect(await shows(/↑2/)).toBeDefined()
-      git.head = head
-      await clock.advance(20_000)
-      expect(await shows(/feature\/loop \+12 −3 \(2\) · Opus5\.5/)).toBeDefined()
-    }
+  test('a detached HEAD shows them by its commit', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const { git } = host(on)
+    git.branch = ''
+    git.unpushed = 1
+    await start($)
+    expect(await bandHas($, /abc1234 ↑1 \+12 −3/)).toBeDefined()
+  })
+
+  test('a repository without a remote has nowhere to push, so shows none', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const { git, seen } = host(on)
+    git.remotes = ''
+    git.unpushed = 5
+    await start($)
+    expect(await bandHas($, /↑/)).toBeUndefined()
+    expect(await bandHas($, /feature\/loop \+12 −3 \(2\)/)).toBeDefined()
+    expect(seen.commands).toEqual([])
   })
 })
 
@@ -260,8 +291,7 @@ describe('compaction', () => {
     compactAt.value = 60_000
     usage.value = { ...usage.value, context: { window: 200_000, tokens: 52_000, percent: 26 } }
     await start($)
-    const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-    expect(await band.find({ text: /26% · compact in 8k/ })).toBeDefined()
+    expect(await bandHas($, /26% · compact in 8k/)).toBeDefined()
   })
 
   test("on the model's own limit there is no countdown: the engine compacts only once a request no longer fits", async ($, on) => {
@@ -271,35 +301,63 @@ describe('compaction', () => {
     compactAt.source = 'auto'
     usage.value = { ...usage.value, context: { window: 200_000, tokens: 52_000, percent: 26 } }
     await start($)
-    const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-    expect(await band.find({ text: /compact (in|due)/ })).toBeUndefined()
+    expect(await bandHas($, /compact (in|due)/)).toBeUndefined()
   })
 
-  test("the compactions the session's transcript records are counted at the next poll", async ($, on) => {
+  test("the compactions the session's transcript records are counted at the next poll, reading only what was added", async ($, on) => {
     const clock = mock.clock(on, { now: NOW })
-    const { transcript } = host(on)
+    const { transcript, reads } = host(on)
     await start($)
-    let band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-    expect(await band.find({ text: /compacted/ })).toBeUndefined()
-    await band.unmount()
-    transcript.compactions = 2
-    transcript.size += 1_000
+    expect(await bandHas($, /compacted/)).toBeUndefined()
+    const before = transcript.text.length
+    transcript.text += ROW + LINE + ROW
     await clock.advance(5_000)
-    band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-    expect(await band.find({ text: /compacted ×2/ })).toBeDefined()
+    expect(await bandHas($, /compacted ×2/)).toBeDefined()
+    expect(reads.at(-1)).toEqual({ offset: before, length: transcript.text.length - before })
   })
 
-  test('after /cd the transcript is read from the new directory\'s folder', async ($, on) => {
+  test('a row the previous read cut in two is counted once', async ($, on) => {
     const clock = mock.clock(on, { now: NOW })
     const { transcript } = host(on)
-    transcript.compactions = 1
+    const cut = ROW.indexOf('compact_') + 4
+    transcript.text += ROW + ROW.slice(0, cut)
     await start($)
-    transcript.root = '/home/u/next'
+    expect(await bandHas($, /compacted ×1/)).toBeDefined()
+    transcript.text += ROW.slice(cut) + LINE
+    await clock.advance(5_000)
+    expect(await bandHas($, /compacted ×2/)).toBeDefined()
+  })
+
+  test('a transcript past one read is read in ranges, a row across their border counted once', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const { transcript, reads } = host(on)
+    const border = 4 * 1024 * 1024
+    transcript.text = 'x'.repeat(border - 20) + '\n' + ROW + LINE
+    await start($)
+    expect(await bandHas($, /compacted ×1/)).toBeDefined()
+    expect(reads).toEqual([{ offset: 0, length: border }, { offset: border, length: transcript.text.length - border }])
+  })
+
+  test('a transcript at another path, as after /cd, is read from its start', async ($, on) => {
+    const clock = mock.clock(on, { now: NOW })
+    const { transcript } = host(on)
+    transcript.text += ROW
+    await start($)
     transcript.path = '/home/u/.claude/projects/-home-u-next/s1.jsonl'
-    transcript.compactions = 3
+    transcript.text = LINE + ROW + ROW + ROW
     await clock.advance(5_000)
-    const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-    expect(await band.find({ text: /compacted ×3/ })).toBeDefined()
+    expect(await bandHas($, /compacted ×3/)).toBeDefined()
+  })
+
+  test('a transcript that got shorter is read again from its start', async ($, on) => {
+    const clock = mock.clock(on, { now: NOW })
+    const { transcript } = host(on)
+    transcript.text += ROW + LINE + ROW + LINE
+    await start($)
+    expect(await bandHas($, /compacted ×2/)).toBeDefined()
+    transcript.text = LINE + ROW
+    await clock.advance(5_000)
+    expect(await bandHas($, /compacted ×1/)).toBeDefined()
   })
 
   test('after a /compact between turns the band shows the context unknown, not the old fill', async ($, on) => {
@@ -310,22 +368,10 @@ describe('compaction', () => {
     usage.value = { ...usage.value, context: { window: 200_000, tokens: 62_000, percent: 31 } }
     await $.turn.complete({ answer: 'done', durationMs: 1_000, isAborted: false, turnId: 't1', reason: 'answer' })
     usage.value = { ...usage.value, context: { window: 200_000 } }
-    transcript.compactions = 1
-    transcript.size += 1_000
+    transcript.text += ROW
     await clock.advance(5_000)
-    const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-    expect(await band.find({ text: /—\/200k —% · compacted ×1/ })).toBeDefined()
-    expect(await band.find({ text: /\+12k/ })).toBeUndefined()
-  })
-
-  test('the transcript of a session resumed from another directory is found by its id', async ($, on) => {
-    mock.clock(on, { now: NOW })
-    const { transcript } = host(on)
-    transcript.path = '/home/u/.claude/projects/-home-u-old/s1.jsonl'
-    transcript.compactions = 1
-    await start($)
-    const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-    expect(await band.find({ text: /compacted ×1/ })).toBeDefined()
+    expect(await bandHas($, /—\/200k —% · compacted ×1/)).toBeDefined()
+    expect(await bandHas($, /\+12k/)).toBeUndefined()
   })
 })
 
@@ -337,14 +383,43 @@ describe('another session in place', () => {
     transcript.id = 's2'
     usage.value = { ...usage.value, context: { window: 200_000, tokens: 9_000, percent: 4 } }
     await clock.advance(5_000)
-    const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-    expect(await band.find({ text: /4%/ })).toBeDefined()
-    expect(await band.find({ text: /Opus5\.5 xhigh/ })).toBeDefined()
+    expect(await bandHas($, /4%/)).toBeDefined()
+    expect(await bandHas($, /Opus5\.5/)).toBeDefined()
+  })
+
+  test("a limit already past a mark is not announced again: it is the account's, not the session's", async ($, on) => {
+    const clock = mock.clock(on, { now: NOW })
+    const { usage, transcript, seen } = host(on)
+    usage.value = { ...usage.value, rateLimits: [{ kind: 'five_hour', percentUsed: 85, resetsAt: '2026-10-06T15:00:00Z' }] }
+    await start($)
+    transcript.id = 's2'
+    await clock.advance(5_000)
+    expect(seen.toasts.filter(t => t.includes('5h limit at 85%'))).toHaveLength(1)
+  })
+})
+
+describe('a session with nowhere to draw', () => {
+  test('a -p run starts no polling and no processes until a client attaches', async ($, on) => {
+    const clock = mock.clock(on, { now: NOW })
+    const { seen, reads } = host(on)
+    await $.session.start({ cwd: '/home/u/shop', surface: null, isInteractive: false })
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await edit($, 'a.ts')
+    await $.tool.call({ tool: 'Bash', command: 'ls' })
+    await $.turn.complete({ answer: 'done', durationMs: 1_000, isAborted: false, turnId: 't1', reason: 'answer' })
+    await clock.advance(30_000)
+    expect(seen.runs).toBe(0)
+    // No poll ran either: it would have read the transcript.
+    expect(reads).toHaveLength(0)
+
+    await $.session.attach({ surface: 'vscode', clientId: 'vscode:default' })
+    expect(await bandHas($, /feature\/loop \+12 −3 \(2\)/, 'vscode')).toBeDefined()
+    expect(seen.runs).toBeGreaterThan(0)
   })
 })
 
 describe('measurements', () => {
-  test('alerts once past a mark, and the band shows the pace that runs a window out', async ($, on) => {
+  test('alerts once past a mark, every mark a reading crossed in one toast, and the band shows the pace', async ($, on) => {
     mock.clock(on, { now: NOW })
     const { seen } = host(on)
     await start($)
@@ -357,11 +432,8 @@ describe('measurements', () => {
     await $.session.measure(measure)
     await $.session.measure({ ...measure, changed: ['cost'] })
 
-    expect(seen.toasts.filter(t => t.includes('Context is 86% full'))).toHaveLength(1)
-    expect(seen.toasts.filter(t => t.includes('5h limit at 96%, resets in 2h0m'))).toHaveLength(1)
-
-    const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-    expect(await band.find({ text: /ctx ▰▰▰▰▰▰▰▰▰▱ 172k\/200k 86%/ })).toBeDefined()
-    expect(await band.find({ text: /\$2\.00  │  5h 96% ⇡ out ~7m  │  ⏱ 10m/ })).toBeDefined()
+    expect(seen.toasts).toEqual(['Context is 86% full. Consider /compact. 5h limit at 96%, resets in 2h0m.'])
+    expect(await bandHas($, /ctx ▰▰▰▰▰▰▰▰▰▱ 172k\/200k 86%/)).toBeDefined()
+    expect(await bandHas($, /\$2\.00  │  5h 96% ⇡ out ~7m  │  ⏱ 10m/)).toBeDefined()
   })
 })

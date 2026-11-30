@@ -4,16 +4,14 @@ import type { EngineInterface, Register, SessionRateLimit, ToolCallInput, ToolCa
 import {
   bandLines,
   callKey,
-  configuredEffort,
+  countOccurrences,
   crossed,
+  dirtyFiles,
   editedPath,
   fmtReset,
-  isActiveAgent,
   limitLabel,
   parseShortstat,
-  parseStatus,
   pinnedCacheTtl,
-  projectKey,
   spinnerSuffix,
   toUsage,
 } from './format'
@@ -26,6 +24,8 @@ const GIT_STALE_MS = 15_000
 const GIT_MIN_GAP_MS = 3_000
 // The transcript's row for each compaction of the main conversation; a subagent's go to its own file.
 const COMPACT_ROW = '"subtype":"compact_boundary"'
+// The most one $.fs.read answers.
+const READ_MAX = 4 * 1024 * 1024
 
 const usageAtom = atom({ plugin: 'loopline', key: 'usage' } as const, null)
 const identityAtom = atom({ plugin: 'loopline', key: 'identity' } as const, {
@@ -38,7 +38,6 @@ const identityAtom = atom({ plugin: 'loopline', key: 'identity' } as const, {
   removed: 0,
 })
 const turnAtom = atom({ plugin: 'loopline', key: 'turn' } as const, null)
-const agentsAtom = atom({ plugin: 'loopline', key: 'agents' } as const, { active: 0, total: 0 })
 const warningAtom = atom({ plugin: 'loopline', key: 'warning' } as const, null)
 const ctxDeltaAtom = atom({ plugin: 'loopline', key: 'ctxDelta' } as const, null)
 const cacheAtom = atom({ plugin: 'loopline', key: 'cacheAt' } as const, null)
@@ -47,36 +46,47 @@ const compactionsAtom = atom({ plugin: 'loopline', key: 'compactions' } as const
 const compactAtAtom = atom({ plugin: 'loopline', key: 'compactAt' } as const, null)
 
 // Bookkeeping a reload starts over, which costs at most a repeated alert. Drawing reads only
-// `subagents`, which the next poll or request fills again.
+// `subagents`, which the subagents' next requests fill again.
 let turnFiles = new Set<string>()
 const failStreaks = new Map<string, number>()
 const warnedKeys = new Set<string>()
+// Rate limits are the account's, not the session's: another session in place keeps them.
 const limitSeen = new Map<string, number>()
 let ctxSeen: number | undefined
 let gitCheckedAt = 0
 let modelSeen = ''
 let sessionSeen = ''
+let isShown = false
 let isPolling = false
 let transcript: Transcript | null = null
 const subagents = new Set<string>()
 
 type Settings = { stuckThreshold: number }
-type Transcript = { id: string; root: string; path: string | null; size: number; isScanned: boolean }
+/** The byte the transcript has been read up to, the compaction rows before it, and the tail a row may continue from. */
+type Transcript = { path: string; offset: number; compactions: number; carry: string }
 
 export const register: Register = (on, options) => {
   const settings: Settings = {
     stuckThreshold: Math.max(2, Number(options.stuckThreshold ?? 3)),
   }
 
+  // A -p run, or the SDK until a client attaches, draws nowhere: nothing to poll for there.
   on('session.start', async ($, e, next) => {
     sessionSeen = await $.session.id()
-    await refreshAll($)
-    $.clock.every(POLL_MS, () => void poll($))
+    if (e.surface !== null) await show($)
+    return next(e)
+  })
+
+  on('session.attach', async ($, e, next) => {
+    await show($)
     return next(e)
   })
 
   on('turn.start', async ($, e, next) => {
-    if (e.agentId !== undefined) return next(e)
+    if (e.agentId !== undefined) {
+      subagents.add(e.agentId)
+      return next(e)
+    }
     const now = await $.clock.now()
     const { context } = await $.session.usage()
     turnFiles = new Set()
@@ -94,9 +104,9 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  // Each model request carries the model and the effort actually used, after any downgrade;
-  // a response that reports cache tokens restarts the prompt cache's clock, and one without
-  // (caching off, or cut by a gateway) stops it.
+  // Each model request names its model and effort, a fallback's included; before the first there
+  // is no effort to show. A response that reports cache tokens restarts the prompt cache's clock,
+  // and one without (caching off, or cut by a gateway) stops it.
   on('turn.step', async function* ($, e, next) {
     if (e.agentId !== undefined) {
       subagents.add(e.agentId)
@@ -148,16 +158,14 @@ export const register: Register = (on, options) => {
       cacheTtl: await read($, cacheTtlAtom),
       compactions: await read($, compactionsAtom),
       compactAt: await read($, compactAtAtom),
-      agents: await read($, agentsAtom),
       warning: await read($, warningAtom),
       now: await $.clock.now(),
       width: e.props.bodyColumns,
     })
-    const theirs = await next(e)
+    // The band is asked once per plugin (`e.plugin`), so `next(e)` holds no other mod's rows to keep.
     const { Box, Text } = $.ui.resolve(e)
     return (
       <Box flexDirection="column">
-        {theirs}
         {lines.map(line => (
           <Text wrap="truncate-end" tabular>
             {line.map(seg => <Text {...segProps(seg)}>{seg.text}</Text>)}
@@ -187,34 +195,35 @@ function resetBookkeeping(): void {
   turnFiles = new Set()
   failStreaks.clear()
   warnedKeys.clear()
-  limitSeen.clear()
   ctxSeen = undefined
   modelSeen = ''
   transcript = null
   subagents.clear()
 }
 
+/** The first surface: fill the band and keep it current from now on. */
+async function show($: EngineInterface): Promise<void> {
+  if (isShown) return
+  isShown = true
+  await refreshAll($)
+  $.clock.every(POLL_MS, () => void poll($))
+}
+
 async function refreshAll($: EngineInterface): Promise<void> {
   await refreshUsage($)
   const model = await $.session.model()
-  // Each key alone: the merged settings also carry `env`, which can hold secrets.
-  const configured = {
-    effortLevel: await $.settings.read({ key: 'effortLevel' }),
-    modelSettings: await $.settings.read({ key: 'modelSettings' }),
-  }
-  const effort = configuredEffort(configured, model)
-  await update($, identityAtom, id => ({ ...id, model: id.model ?? model, effort: id.effort ?? effort }))
+  await update($, identityAtom, id => ({ ...id, model: id.model ?? model }))
   const env = {
     force5m: await $.env.get('FORCE_PROMPT_CACHING_5M'),
     ttl: await $.env.get('CLAUDE_CODE_PROMPT_CACHE_TTL'),
     enable1h: await $.env.get('ENABLE_PROMPT_CACHING_1H'),
   }
+  // One key alone: the merged settings also carry `env`, which can hold secrets.
   const ttl = pinnedCacheTtl(env, await $.settings.read({ key: 'promptCacheTtl' }))
   await update($, cacheTtlAtom, () => ttl)
   await refreshCompactAt($)
   await refreshCompactions($)
   await refreshGit($, await $.clock.now())
-  await refreshAgents($)
 }
 
 /**
@@ -245,58 +254,33 @@ async function refreshCompactAt($: EngineInterface): Promise<void> {
  * or the login is a Team or Enterprise one, the built-in guard passes session.compact, and the rows it
  * appends, over every mod a person installs. The rows' format is internal to Claude Code and may change
  * in any release, and then the count stays at zero and the band shows none.
+ *
+ * The transcript only grows, so each pass reads the bytes added since the last one. Another session in
+ * place, or /cd moving the file, gives another path, read from its start; a file that got shorter is too.
  */
 async function refreshCompactions($: EngineInterface): Promise<void> {
-  const id = await $.session.id()
-  // /cd moves the transcript to the new directory's folder.
-  const root = await $.session.root()
-  if (transcript?.id !== id || transcript.root !== root) transcript = { id, root, path: null, size: -1, isScanned: false }
+  const { transcriptPath: path } = await $.session.info()
+  // A session that keeps no transcript on this machine.
+  if (path === '') return
+  const stat = await $.fs.stat(path).catch(() => null)
+  if (stat === null) return
+  if (transcript?.path !== path || stat.size < transcript.offset) transcript = { path, offset: 0, compactions: 0, carry: '' }
   const t = transcript
-  t.path ??= await findTranscript($, t)
-  if (t.path === null) return
-  const stat = await $.fs.stat(t.path).catch(() => null)
-  if (stat === null) {
-    t.path = null
-    return
+  while (t.offset < stat.size) {
+    const length = Math.min(READ_MAX, stat.size - t.offset)
+    const added = await $.fs.read(path, { as: 'text', offset: t.offset, length }).catch(() => null)
+    if (added === null) return
+    // A row cut by the previous read's end continues here.
+    const text = t.carry + added
+    t.compactions += countOccurrences(text, COMPACT_ROW)
+    t.carry = text.slice(-(COMPACT_ROW.length - 1))
+    t.offset += length
   }
-  if (stat.size === t.size) return
-  t.size = stat.size
-  const grep = await $.process.run(['grep', '-c', '-F', COMPACT_ROW, '--', t.path], { timeoutMs: 5_000 }).catch(() => null)
-  // grep exits 1 when nothing matches, and still prints the 0.
-  const count = grep !== null && grep.exitCode <= 1 ? Number.parseInt(grep.stdout, 10) : NaN
   const prev = await read($, compactionsAtom)
-  if (!Number.isInteger(count) || count === prev) return
-  await update($, compactionsAtom, () => count)
+  if (t.compactions === prev) return
+  await update($, compactionsAtom, () => t.compactions)
   // The last turn's growth no longer describes a context a compaction rewrote.
-  if (count > prev) await update($, ctxDeltaAtom, () => null)
-}
-
-/**
- * The session's transcript, `projects/<folder>/<id>.jsonl` under the config folder, where the folder is
- * the one CLAUDE_CODE_PROJECT_DIR_NAME pins or else the session directory's key. One resumed from
- * another directory, or under a path too long for a plain key, is searched for once the session has a
- * prompt, so a transcript not yet written costs no search.
- */
-async function findTranscript($: EngineInterface, t: Transcript): Promise<string | null> {
-  const configDir = await $.env.get('CLAUDE_CONFIG_DIR')
-  const home = (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE'))
-  const config = configDir ?? (home === undefined ? undefined : `${home}/.claude`)
-  if (config === undefined) return null
-  const projects = `${config}/projects`
-  const file = `${t.id}.jsonl`
-  // A pinned folder name counts only beside CLAUDE_CONFIG_DIR.
-  const pinned = configDir === undefined ? undefined : await $.env.get('CLAUDE_CODE_PROJECT_DIR_NAME')
-  for (const folder of [pinned, projectKey(t.root)]) {
-    const path = `${projects}/${folder}/${file}`
-    if (folder !== undefined && (await $.fs.exists(path))) return path
-  }
-  if (t.isScanned || (await $.session.turns()) === 0) return null
-  t.isScanned = true
-  for (const entry of await $.fs.list(projects).catch(() => [])) {
-    const path = `${projects}/${entry.name}/${file}`
-    if (entry.kind === 'dir' && (await $.fs.exists(path))) return path
-  }
-  return null
+  if (t.compactions > prev) await update($, ctxDeltaAtom, () => null)
 }
 
 async function poll($: EngineInterface): Promise<void> {
@@ -313,7 +297,6 @@ async function poll($: EngineInterface): Promise<void> {
       resetBookkeeping()
       await refreshAll($)
     }
-    await refreshAgents($)
     await refreshCompactions($)
     await refreshUsage($)
     const now = await $.clock.now()
@@ -326,35 +309,28 @@ async function poll($: EngineInterface): Promise<void> {
 }
 
 async function refreshGit($: EngineInterface, now: number): Promise<void> {
+  // Nothing draws the branch yet: no processes for it.
+  if (!isShown) return
   gitCheckedAt = now
-  const current = await $.process.run(['git', 'branch', '--show-current'], { timeoutMs: 5_000 }).catch(() => null)
-  if (current === null || current.exitCode !== 0) {
+  // A command's output when it succeeded, else null.
+  const git = async (...args: string[]) => {
+    const ran = await $.process.run(['git', ...args], { timeoutMs: 5_000 }).catch(() => null)
+    return ran !== null && ran.exitCode === 0 ? ran.stdout : null
+  }
+  const current = await git('branch', '--show-current')
+  if (current === null) {
     await update($, identityAtom, id => ({ ...id, branch: null, ahead: 0, dirty: 0, added: 0, removed: 0 }))
     return
   }
-  let branch = current.stdout.trim()
-  if (branch === '') {
-    const head = await $.process.run(['git', 'rev-parse', '--short', 'HEAD'], { timeoutMs: 5_000 }).catch(() => null)
-    branch = head?.stdout.trim() || 'HEAD'
-  }
-  // `--branch` reads the upstream from local refs: no fetch, so nothing behind is known or shown.
-  const status = await $.process.run(['git', 'status', '--porcelain', '--branch'], { timeoutMs: 5_000 }).catch(() => null)
-  const { dirty, ahead } = parseStatus(status === null ? '' : status.stdout)
-  const stat = dirty === 0
-    ? null
-    : await $.process.run(['git', 'diff', 'HEAD', '--shortstat'], { timeoutMs: 5_000 }).catch(() => null)
-  const { added, removed } = parseShortstat(stat !== null && stat.exitCode === 0 ? stat.stdout : '')
+  const branch = current.trim() || (await git('rev-parse', '--short', 'HEAD'))?.trim() || 'HEAD'
+  const dirty = dirtyFiles((await git('status', '--porcelain')) ?? '')
+  const { added, removed } = parseShortstat((dirty === 0 ? null : await git('diff', 'HEAD', '--shortstat')) ?? '')
+  // Work no remote holds lives on this machine alone, on any branch or a detached HEAD. The remotes are
+  // known from local refs: no fetch. Without a remote there is nowhere to push, so nothing to show.
+  const remotes = (await git('remote'))?.trim() ?? ''
+  const unpushed = remotes === '' ? null : await git('rev-list', '--count', 'HEAD', '--not', '--remotes')
+  const ahead = unpushed === null ? 0 : Number.parseInt(unpushed, 10) || 0
   await update($, identityAtom, id => ({ ...id, branch, ahead, dirty, added, removed }))
-}
-
-async function refreshAgents($: EngineInterface): Promise<void> {
-  const list = await $.agent.list()
-  for (const agent of list) subagents.add(agent.id)
-  const active = list.filter(a => isActiveAgent(a.status)).length
-  const prev = await read($, agentsAtom)
-  if (prev.active !== active || prev.total !== list.length) {
-    await update($, agentsAtom, () => ({ active, total: list.length }))
-  }
 }
 
 async function recordCall($: EngineInterface, e: ToolCallInput, ran: ToolCallResult, settings: Settings): Promise<void> {
@@ -394,7 +370,6 @@ async function recordCall($: EngineInterface, e: ToolCallInput, ran: ToolCallRes
       $.ui.toast(`${text}. Is the agent stuck?`, { timeoutMs: 8_000 })
     }
   }
-  if (e.tool === 'Agent') await refreshAgents($)
 }
 
 async function finishTurn($: EngineInterface): Promise<void> {
@@ -408,25 +383,29 @@ async function finishTurn($: EngineInterface): Promise<void> {
   const now = await $.clock.now()
   await refreshCompactAt($)
   await refreshGit($, now)
-  await refreshAgents($)
 }
 
+/**
+ * One toast for every mark one reading crossed: a newer toast can take the place of one still showing,
+ * so two at once would leave only the last.
+ */
 async function alertThresholds(
   $: EngineInterface,
   ctxPercent: number | undefined,
   limits: readonly SessionRateLimit[],
 ): Promise<void> {
+  const notes: string[] = []
   if (ctxPercent !== undefined) {
     const mark = crossed(ctxSeen ?? 0, ctxPercent, CONTEXT_MARKS)
     ctxSeen = ctxPercent
-    if (mark !== null) $.ui.toast(`Context is ${Math.round(ctxPercent)}% full. Consider /compact.`, { timeoutMs: 8_000 })
+    if (mark !== null) notes.push(`Context is ${Math.round(ctxPercent)}% full. Consider /compact.`)
   }
   for (const limit of limits) {
     const mark = crossed(limitSeen.get(limit.kind) ?? 0, limit.percentUsed, LIMIT_MARKS)
     limitSeen.set(limit.kind, limit.percentUsed)
     if (mark === null) continue
     const reset = fmtReset(limit.resetsAt, await $.clock.now())
-    const text = `${limitLabel(limit.kind)} limit at ${Math.round(limit.percentUsed)}%${reset === null ? '' : `, resets in ${reset}`}`
-    $.ui.toast(text, { timeoutMs: 8_000 })
+    notes.push(`${limitLabel(limit.kind)} limit at ${Math.round(limit.percentUsed)}%${reset === null ? '' : `, resets in ${reset}`}.`)
   }
+  if (notes.length > 0) $.ui.toast(notes.join(' '), { timeoutMs: 8_000 })
 }

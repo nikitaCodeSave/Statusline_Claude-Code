@@ -6,8 +6,9 @@ import {
   cacheTtlMs,
   callKey,
   compactLeft,
-  configuredEffort,
+  countOccurrences,
   crossed,
+  dirtyFiles,
   editedPath,
   exhaustIn,
   fit,
@@ -16,11 +17,10 @@ import {
   fmtReset,
   fmtTokens,
   parseShortstat,
-  parseStatus,
   pinnedCacheTtl,
-  projectKey,
   shortModel,
   spinnerSuffix,
+  toUsage,
 } from '../hooks/format'
 import type { BandView, Seg } from '../hooks/format'
 
@@ -45,7 +45,6 @@ const VIEW: BandView = {
   cacheTtl: null,
   compactions: 0,
   compactAt: null,
-  agents: { active: 0, total: 0 },
   warning: null,
   now: NOW,
   width: 200,
@@ -76,16 +75,6 @@ describe('formatting', () => {
     expect(shortModel('Opus 5.5')).toBe('Opus 5.5')
   })
 
-  test('effort comes from the settings for the model first, then the global one', () => {
-    const perModel = { modelSettings: { 'claude-opus-5-5': { effortLevel: 'xhigh' } }, effortLevel: 'medium' }
-    expect(configuredEffort(perModel, 'claude-opus-5-5')).toBe('xhigh')
-    expect(configuredEffort(perModel, 'claude-opus-5-5[1m]')).toBe('xhigh')
-    expect(configuredEffort(perModel, 'claude-opus-5-5-20261001')).toBe('xhigh')
-    expect(configuredEffort(perModel, 'claude-sonnet-5-5')).toBe('medium')
-    expect(configuredEffort({ modelSettings: { 'claude-opus-5-5': {} } }, 'claude-opus-5-5')).toBeNull()
-    expect(configuredEffort({}, 'claude-opus-5-5')).toBeNull()
-  })
-
   test('bar, crossed and shortstat', () => {
     expect(bar(23)).toBe('▰▰▱▱▱▱▱▱▱▱')
     expect(crossed(60, 90, [70, 85])).toBe(85)
@@ -94,13 +83,9 @@ describe('formatting', () => {
     expect(parseShortstat(' 1 file changed, 1 insertion(+)\n')).toEqual({ added: 1, removed: 0 })
   })
 
-  test('git status: the changed files, and the commits ahead of the upstream alone', () => {
-    expect(parseStatus('## main...origin/main [ahead 3]\n M a.ts\n?? b.md\n')).toEqual({ dirty: 2, ahead: 3 })
-    expect(parseStatus('## main...origin/main [ahead 2, behind 5]\n')).toEqual({ dirty: 0, ahead: 2 })
-    expect(parseStatus('## main...origin/main [behind 5]\n M a.ts\n')).toEqual({ dirty: 1, ahead: 0 })
-    for (const head of ['## main...origin/main [gone]', '## feat/x', '## HEAD (no branch)']) {
-      expect(parseStatus(`${head}\n`)).toEqual({ dirty: 0, ahead: 0 })
-    }
+  test('git status: one changed or untracked file a line', () => {
+    expect(dirtyFiles(' M a.ts\n?? b.md\n')).toBe(2)
+    expect(dirtyFiles('')).toBe(0)
   })
 
   test('calls are keyed for the stuck detector; edits name their file', () => {
@@ -110,9 +95,16 @@ describe('formatting', () => {
     expect(editedPath('Read', { file_path: '/a.ts' })).toBeNull()
   })
 
-  test('a directory keys its transcripts folder as Claude Code does', () => {
-    expect(projectKey('/home/nikita/PROJECTS/Statusline_Claude-Code')).toBe('-home-nikita-PROJECTS-Statusline-Claude-Code')
-    expect(projectKey('C:\\Users\\u\\my app')).toBe('C--Users-u-my-app')
+  test('occurrences are counted whole and apart', () => {
+    expect(countOccurrences('a{"x":1}b{"x":1}{"x":1}', '{"x":1}')).toBe(3)
+    expect(countOccurrences('{"x":', '{"x":1}')).toBe(0)
+    expect(countOccurrences('', '{"x":1}')).toBe(0)
+  })
+
+  test('usage keeps the cost and marks a price Claude Code did not know', () => {
+    const context = { window: 200_000, tokens: 45_000, percent: 23 }
+    expect(toUsage(NOW, context, [], { usd: 1.5, hasUnknownPrice: true }).hasUnknownPrice).toBe(true)
+    expect(toUsage(NOW, context, [], { usd: 1.5 })).toEqual({ startedAt: NOW, ctxWindow: 200_000, ctxTokens: 45_000, ctxPercent: 23, usd: 1.5, limits: [] })
   })
 })
 
@@ -175,10 +167,10 @@ describe('band', () => {
     expect(pinnedCacheTtl({ force5m: '0' }, 7)).toBeNull()
   })
 
-  test('working: the band keeps agents and a stuck call; the turn itself goes to the spinner', () => {
+  test('working: the band keeps a stuck call; the turn itself goes to the spinner', () => {
     const turn = { id: 't', startedAt: NOW - 134_000, tools: 23, edits: 5, files: 3 }
-    const lines = bandLines({ ...VIEW, turn, agents: { active: 2, total: 3 }, warning: 'npm test failed 3× in a row' })
-    expect(text(lines[2])).toBe('⧉ 2 agents  │  ⚠ npm test failed 3× in a row')
+    const lines = bandLines({ ...VIEW, turn, warning: 'npm test failed 3× in a row' })
+    expect(text(lines[2])).toBe('⚠ npm test failed 3× in a row')
     expect(bandLines({ ...VIEW, turn })).toHaveLength(2)
     expect(spinnerSuffix(turn)).toBe(' · 23 tools · 5 edits/3 files')
     expect(spinnerSuffix({ ...turn, edits: 0, files: 0, tools: 1 })).toBe(' · 1 tool')
@@ -193,11 +185,12 @@ describe('band', () => {
     expect(text(bandLines({ ...VIEW, compactAt: 40_000, compactions: 1 })[0])).toContain('23% +12k · compact due · compacted ×1')
   })
 
-  test('idle with background agents still running', () => {
-    expect(text(bandLines({ ...VIEW, agents: { active: 1, total: 1 } })[2])).toBe('⧉ 1 agent')
+  test('the cost is marked when a model in it has no known price', () => {
+    const unknown = { ...VIEW.usage!, hasUnknownPrice: true as const }
+    expect(text(bandLines({ ...VIEW, usage: unknown })[1])).toBe('$1.23?  │  5h 34% @2h10m · 7d 12%  │  cache 41m  │  ⏱ 1h12m')
   })
 
-  test('commits ahead of the upstream sit by the branch, uncoloured, and stay when the diff gives way', () => {
+  test('commits no remote holds sit by the branch, uncoloured, and stay when the diff gives way', () => {
     const ahead = { ...VIEW, identity: { ...VIEW.identity, ahead: 3 } }
     expect(text(bandLines(ahead)[0])).toBe('main ↑3 +184 −37 (6) · Opus5.5 xhigh  │  ctx ▰▰▱▱▱▱▱▱▱▱ 45k/200k 23% +12k')
     expect(bandLines(ahead)[0]?.[1]).toEqual({ text: ' ↑3' })

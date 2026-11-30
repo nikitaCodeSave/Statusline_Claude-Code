@@ -3,7 +3,6 @@
 import type { SessionContextUsage, SessionCost, SessionRateLimit } from 'claude-code'
 
 import type {
-  LooplineAgents,
   LooplineCacheTtl,
   LooplineIdentity,
   LooplineLimit,
@@ -30,14 +29,12 @@ export type BandView = {
   cacheTtl: LooplineCacheTtl | null
   compactions: number
   compactAt: number | null
-  agents: LooplineAgents
   warning: string | null
   now: number
   width: number
 }
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit'])
-const ACTIVE_AGENT = new Set(['pending', 'running', 'waiting'])
 const WINDOW_MS: Readonly<Record<string, number>> = { five_hour: 5 * 3_600_000, seven_day: 7 * 86_400_000 }
 const HOUR = 3_600_000
 const SEP: Seg = { text: '  │  ', dim: true }
@@ -105,22 +102,6 @@ export function shortModel(id: string | null): string {
   return family.charAt(0).toUpperCase() + family.slice(1) + version.join('.') + (isWide ? '(1m)' : '')
 }
 
-/**
- * The effort the settings pin for this model: its `modelSettings` entry (keyed by the canonical
- * name, which also stands for the dated and `[1m]` spellings), else the top-level `effortLevel`.
- */
-export function configuredEffort(settings: Readonly<Record<string, unknown>>, model: string): string | null {
-  const perModel = asRecord(settings.modelSettings)
-  const canonical = model.replace(/\[[^\]]*\]$/, '').replace(/-\d{8}$/, '')
-  const level = asRecord(perModel?.[canonical] ?? perModel?.[model])?.effortLevel
-  if (typeof level === 'string') return level
-  return typeof settings.effortLevel === 'string' ? settings.effortLevel : null
-}
-
-function asRecord(value: unknown): Readonly<Record<string, unknown>> | undefined {
-  return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : undefined
-}
-
 export function limitLabel(kind: string): string {
   if (kind === 'five_hour') return '5h'
   if (kind === 'seven_day') return '7d'
@@ -168,10 +149,6 @@ function isTruthy(value: string | undefined): boolean {
   return value !== undefined && ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase())
 }
 
-export function isActiveAgent(status: string): boolean {
-  return ACTIVE_AGENT.has(status)
-}
-
 /** The highest mark the value climbed past since the previous reading, or null. */
 export function crossed(prev: number, next: number, marks: readonly number[]): number | null {
   let hit: number | null = null
@@ -179,15 +156,16 @@ export function crossed(prev: number, next: number, marks: readonly number[]): n
   return hit
 }
 
-/**
- * `git status --porcelain --branch` -> changed and untracked files, and commits ahead of the upstream.
- * Without an upstream, detached or with the upstream gone, the `##` line names no `ahead`.
- */
-export function parseStatus(text: string): { dirty: number; ahead: number } {
-  const lines = text.split('\n').filter(Boolean)
-  const head = lines[0]?.startsWith('## ') === true ? lines.shift() : undefined
-  const ahead = head === undefined ? undefined : /\[ahead (\d+)/.exec(head)?.[1]
-  return { dirty: lines.length, ahead: Number(ahead ?? 0) }
+/** `git status --porcelain` -> changed and untracked files, one line each. */
+export function dirtyFiles(text: string): number {
+  return text.split('\n').filter(Boolean).length
+}
+
+/** How many times `needle` occurs in `text`, none overlapping. */
+export function countOccurrences(text: string, needle: string): number {
+  let count = 0
+  for (let at = text.indexOf(needle); at !== -1; at = text.indexOf(needle, at + needle.length)) count++
+  return count
 }
 
 /** `git diff --shortstat` -> lines added and removed. */
@@ -195,15 +173,6 @@ export function parseShortstat(text: string): { added: number; removed: number }
   const added = /(\d+) insertions?\(\+\)/.exec(text)?.[1]
   const removed = /(\d+) deletions?\(-\)/.exec(text)?.[1]
   return { added: Number(added ?? 0), removed: Number(removed ?? 0) }
-}
-
-/**
- * The folder under `projects/` Claude Code keeps a directory's transcripts in: the path with every
- * character but letters and digits a dash. A key past 200 characters is cut and gets a hash of the
- * path, which only a search finds.
- */
-export function projectKey(path: string): string {
-  return path.replace(/[^a-zA-Z0-9]/g, '-')
 }
 
 export function toUsage(
@@ -222,6 +191,7 @@ export function toUsage(
   if (context.tokens !== undefined) usage.ctxTokens = context.tokens
   if (context.percent !== undefined) usage.ctxPercent = context.percent
   if (cost !== undefined) usage.usd = cost.usd
+  if (cost?.hasUnknownPrice === true) usage.hasUnknownPrice = true
   return usage
 }
 
@@ -373,24 +343,23 @@ function spendLine(v: BandView): Seg[] {
   const { usage, now } = v
   if (usage === null) return []
   const usd = usage.usd ?? 0
+  // An estimate either way; `?` where a model without a known price went at another's rates.
+  const cost = fmtUsd(usd) + (usage.hasUnknownPrice === true ? '?' : '')
   return joinGroups([
-    [{ text: fmtUsd(usd), ...(usd > 0 ? { color: 'warning' } : { dim: true }) }],
+    [{ text: cost, ...(usd > 0 ? { color: 'warning' } : { dim: true }) }],
     joinGroups(usage.limits.map(l => limitSegs(l, now)), DOT),
     cacheSegs(v),
     [{ text: `⏱ ${fmtDuration(now - usage.startedAt)}`, optional: true }],
   ], SEP)
 }
 
-function loopLine(v: BandView): Seg[] {
-  const groups: Seg[][] = []
-  if (v.agents.active > 0) groups.push([{ text: `⧉ ${plural(v.agents.active, 'agent')}`, color: 'suggestion' }])
-  if (v.warning !== null) groups.push([{ text: `⚠ ${v.warning}`, color: 'warning' }])
-  return joinGroups(groups, SEP)
+function warningLine(v: BandView): Seg[] {
+  return v.warning === null ? [] : [{ text: `⚠ ${v.warning}`, color: 'warning' }]
 }
 
 /** The band's lines, each fitted to the band's width; an empty line is left out. */
 export function bandLines(v: BandView): Seg[][] {
-  return [identityLine(v), spendLine(v), loopLine(v)]
+  return [identityLine(v), spendLine(v), warningLine(v)]
     .filter(line => line.length > 0)
     .map(line => fit(line, v.width))
 }
