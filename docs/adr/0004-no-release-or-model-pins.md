@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded by 0013
 ---
 # Руководство агента не закрепляет ни релиз Claude Code, ни идентификатор модели
 
