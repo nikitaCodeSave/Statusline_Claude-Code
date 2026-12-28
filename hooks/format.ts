@@ -1,14 +1,8 @@
 // Pure helpers: no `$` here, so tests reach them directly.
 
-import type { SessionContextUsage, SessionCost, SessionRateLimit } from 'claude-code'
+import type { SessionUsage } from 'claude-code'
 
-import type {
-  LooplineCacheTtl,
-  LooplineIdentity,
-  LooplineLimit,
-  LooplineTurn,
-  LooplineUsage,
-} from '../types'
+import type { LooplineIdentity, LooplineLimit, LooplineTurn, LooplineUsage } from '../types'
 
 /** One styled run of text; `optional` runs are dropped first when a line is too wide, a `group`'s together. */
 export type Seg = {
@@ -25,10 +19,7 @@ export type BandView = {
   identity: LooplineIdentity
   turn: LooplineTurn | null
   ctxDelta: number | null
-  cacheAt: number | null
-  cacheTtl: LooplineCacheTtl | null
   compactions: number
-  compactAt: number | null
   warning: string | null
   now: number
   width: number
@@ -37,6 +28,7 @@ export type BandView = {
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit'])
 const WINDOW_MS: Readonly<Record<string, number>> = { five_hour: 5 * 3_600_000, seven_day: 7 * 86_400_000 }
 const HOUR = 3_600_000
+const CACHE_MS = { '5m': 5 * 60_000, '1h': HOUR } as const
 const SEP: Seg = { text: '  │  ', dim: true }
 const DOT: Seg = { text: ' · ', dim: true }
 
@@ -124,31 +116,6 @@ export function exhaustIn(limit: LooplineLimit, now: number): number | null {
   return now + left < resetAt - 60_000 ? left : null
 }
 
-/**
- * The main conversation's cache TTL as Claude Code picks it: a pinned one, else an hour on a subscription
- * (which reports plan limits) within its plan, and five minutes on the API or past a plan limit, where
- * usage credits pay.
- */
-export function cacheTtlMs(pinned: LooplineCacheTtl | null, limits: readonly LooplineLimit[]): number {
-  if (pinned !== null) return pinned === '1h' ? HOUR : 5 * 60_000
-  const plan = limits.filter(l => l.kind === 'five_hour' || l.kind === 'seven_day')
-  return plan.length > 0 && plan.every(l => l.percentUsed < 100) ? HOUR : 5 * 60_000
-}
-
-/** The TTL the environment or the settings pin for the main conversation, first match in Claude Code's order. */
-export function pinnedCacheTtl(
-  env: { force5m?: string; ttl?: string; enable1h?: string },
-  setting: unknown,
-): LooplineCacheTtl | null {
-  if (isTruthy(env.force5m)) return '5m'
-  for (const value of [env.ttl, setting]) if (value === '5m' || value === '1h') return value
-  return isTruthy(env.enable1h) ? '1h' : null
-}
-
-function isTruthy(value: string | undefined): boolean {
-  return value !== undefined && ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase())
-}
-
 /** The highest mark the value climbed past since the previous reading, or null. */
 export function crossed(prev: number, next: number, marks: readonly number[]): number | null {
   let hit: number | null = null
@@ -175,23 +142,34 @@ export function parseShortstat(text: string): { added: number; removed: number }
   return { added: Number(added ?? 0), removed: Number(removed ?? 0) }
 }
 
-export function toUsage(
-  startedAt: number,
-  context: SessionContextUsage,
-  rateLimits: readonly SessionRateLimit[],
-  cost: SessionCost | undefined,
-): LooplineUsage {
+/**
+ * The status line's figures, the context measured the way /context measures it: against the auto-compact
+ * window, which can be far smaller than the model's. On the model's own limit (`auto`) the engine compacts
+ * once a request no longer fits, so there is no point to count down to.
+ */
+export function toUsage({ startedAt, context, rateLimits, cost, promptCache }: SessionUsage): LooplineUsage {
+  const compaction = context.breakdown?.isAutoCompactEnabled === true ? context.breakdown : undefined
+  const window = compaction?.rawMaxTokens ?? context.window
   const usage: LooplineUsage = {
     startedAt,
-    ctxWindow: context.window,
+    ctxWindow: window,
     limits: rateLimits.map(l => (l.resetsAt === undefined
       ? { kind: l.kind, percentUsed: l.percentUsed }
       : { kind: l.kind, percentUsed: l.percentUsed, resetsAt: l.resetsAt })),
   }
-  if (context.tokens !== undefined) usage.ctxTokens = context.tokens
-  if (context.percent !== undefined) usage.ctxPercent = context.percent
+  if (context.tokens !== undefined) {
+    usage.ctxTokens = context.tokens
+    usage.ctxPercent = (context.tokens / window) * 100
+  }
+  if (compaction?.autoCompactThreshold !== undefined && compaction.autocompactSource !== 'auto') {
+    usage.compactAt = compaction.autoCompactThreshold
+  }
   if (cost !== undefined) usage.usd = cost.usd
   if (cost?.hasUnknownPrice === true) usage.hasUnknownPrice = true
+  if (promptCache?.expiresAt !== undefined) {
+    const { expiresAt, ttl, recacheTokens } = promptCache
+    usage.cache = { expiresAt, ttl, ...(recacheTokens === undefined ? {} : { recacheTokens }) }
+  }
   return usage
 }
 
@@ -290,7 +268,7 @@ function identityLine(v: BandView): Seg[] {
       ...(delta !== null ? [{ text: ` ${delta}`, dim: true, optional: true }] : []),
     )
   }
-  const left = compactLeft(usage, v.compactAt)
+  const left = compactLeft(usage)
   if (left !== null) {
     ctx.push({ text: left > 0 ? ` · compact in ${fmtTokens(left)}` : ' · compact due', color: 'warning' })
   }
@@ -302,10 +280,10 @@ function identityLine(v: BandView): Seg[] {
 }
 
 /** Tokens left before auto-compaction runs, once fewer than a fifth of them are; null otherwise. */
-export function compactLeft(usage: LooplineUsage | null, compactAt: number | null): number | null {
-  if (usage === null || usage.ctxTokens === undefined || compactAt === null) return null
-  const left = compactAt - usage.ctxTokens
-  return left <= compactAt * 0.2 ? left : null
+export function compactLeft(usage: LooplineUsage | null): number | null {
+  if (usage?.ctxTokens === undefined || usage.compactAt === undefined) return null
+  const left = usage.compactAt - usage.ctxTokens
+  return left <= usage.compactAt * 0.2 ? left : null
 }
 
 /** The spinner's suffix while the main loop works: what it has done so far this turn. */
@@ -330,13 +308,18 @@ function limitSegs(limit: LooplineLimit, now: number): Seg[] {
   return segs
 }
 
+/** The cache clock between turns; in its last fifth and once cold, also what the next request writes again. */
 function cacheSegs(v: BandView): Seg[] {
-  if (v.cacheAt === null || v.turn !== null || v.usage === null) return []
-  const ttl = cacheTtlMs(v.cacheTtl, v.usage.limits)
-  const left = v.cacheAt + ttl - v.now
-  if (left <= 0) return [{ text: 'cache cold', color: 'warning' }]
-  const text = `cache ${Math.ceil(left / 60_000)}m`
-  return [left < ttl * 0.2 ? { text, color: 'warning' } : { text, dim: true }]
+  const cache = v.usage?.cache
+  if (cache === undefined || v.turn !== null) return []
+  const left = cache.expiresAt - v.now
+  const text = left > 0 ? `cache ${Math.ceil(left / 60_000)}m` : 'cache cold'
+  if (left >= CACHE_MS[cache.ttl] * 0.2) return [{ text, dim: true }]
+  const again = cache.recacheTokens
+  return [
+    { text, color: 'warning' },
+    ...(again === undefined ? [] : [{ text: ` ↻${fmtTokens(again)}`, color: 'warning', optional: true }]),
+  ]
 }
 
 function spendLine(v: BandView): Seg[] {

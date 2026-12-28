@@ -3,7 +3,6 @@ import { describe, expect, test } from 'claude-code/testing'
 import {
   bandLines,
   bar,
-  cacheTtlMs,
   callKey,
   compactLeft,
   countOccurrences,
@@ -17,7 +16,6 @@ import {
   fmtReset,
   fmtTokens,
   parseShortstat,
-  pinnedCacheTtl,
   shortModel,
   spinnerSuffix,
   toUsage,
@@ -37,14 +35,12 @@ const VIEW: BandView = {
       { kind: 'five_hour', percentUsed: 34, resetsAt: '2026-10-06T14:10:00Z' },
       { kind: 'seven_day', percentUsed: 12 },
     ],
+    cache: { expiresAt: NOW + 41 * 60_000, ttl: '1h', recacheTokens: 45_000 },
   },
   identity: { model: 'claude-opus-5-5', effort: 'xhigh', branch: 'main', ahead: 0, dirty: 6, added: 184, removed: 37 },
   turn: null,
   ctxDelta: 12_000,
-  cacheAt: NOW - 19 * 60_000,
-  cacheTtl: null,
   compactions: 0,
-  compactAt: null,
   warning: null,
   now: NOW,
   width: 200,
@@ -103,8 +99,34 @@ describe('formatting', () => {
 
   test('usage keeps the cost and marks a price Claude Code did not know', () => {
     const context = { window: 200_000, tokens: 45_000, percent: 23 }
-    expect(toUsage(NOW, context, [], { usd: 1.5, hasUnknownPrice: true }).hasUnknownPrice).toBe(true)
-    expect(toUsage(NOW, context, [], { usd: 1.5 })).toEqual({ startedAt: NOW, ctxWindow: 200_000, ctxTokens: 45_000, ctxPercent: 23, usd: 1.5, limits: [] })
+    const usage = { startedAt: NOW, context, rateLimits: [] }
+    expect(toUsage({ ...usage, cost: { usd: 1.5, hasUnknownPrice: true } }).hasUnknownPrice).toBe(true)
+    expect(toUsage({ ...usage, cost: { usd: 1.5 } })).toEqual({ startedAt: NOW, ctxWindow: 200_000, ctxTokens: 45_000, ctxPercent: 22.5, usd: 1.5, limits: [] })
+  })
+
+  test('the context is measured against the auto-compact window, as /context measures it', () => {
+    const measured = (breakdown: object, tokens?: number) => toUsage({
+      startedAt: NOW,
+      context: { window: 1_000_000, ...(tokens === undefined ? {} : { tokens, percent: 30 }), breakdown: breakdown as never },
+      rateLimits: [],
+    })
+    const tuned = { isAutoCompactEnabled: true, rawMaxTokens: 400_000, autoCompactThreshold: 367_000, autocompactSource: 'experiment' }
+    expect(measured(tuned, 300_000)).toEqual({ startedAt: NOW, ctxWindow: 400_000, ctxTokens: 300_000, ctxPercent: 75, compactAt: 367_000, limits: [] })
+    // Just compacted: the window is known, its fill is not.
+    expect(measured(tuned)).toEqual({ startedAt: NOW, ctxWindow: 400_000, compactAt: 367_000, limits: [] })
+    // Off, nothing compacts at the window: the model's own is the limit.
+    expect(measured({ isAutoCompactEnabled: false, rawMaxTokens: 400_000, autocompactSource: 'experiment' }, 300_000))
+      .toEqual({ startedAt: NOW, ctxWindow: 1_000_000, ctxTokens: 300_000, ctxPercent: 30, limits: [] })
+    // The model's own limit has no point to count down to.
+    expect(measured({ isAutoCompactEnabled: true, rawMaxTokens: 1_000_000, autoCompactThreshold: 967_000, autocompactSource: 'auto' }, 300_000).compactAt).toBeUndefined()
+  })
+
+  test('the prompt cache is kept while it has an expiry, and left out when nothing is cached', () => {
+    const usage = { startedAt: NOW, context: { window: 200_000 }, rateLimits: [] }
+    expect(toUsage({ ...usage, promptCache: { isWarm: true, expiresAt: NOW + 1, ttl: '5m', recacheTokens: 7 } }).cache).toEqual({ expiresAt: NOW + 1, ttl: '5m', recacheTokens: 7 })
+    expect(toUsage({ ...usage, promptCache: { isWarm: true, expiresAt: NOW + 1, ttl: '1h' } }).cache).toEqual({ expiresAt: NOW + 1, ttl: '1h' })
+    expect(toUsage({ ...usage, promptCache: { isWarm: false, ttl: '1h' } }).cache).toBeUndefined()
+    expect(toUsage(usage).cache).toBeUndefined()
   })
 })
 
@@ -141,30 +163,27 @@ describe('band', () => {
     expect(text(bandLines({ ...VIEW, usage })[1])).toBe('$1.23  │  5h 70% ⇡ out ~1h17m  │  cache 41m  │  ⏱ 1h12m')
   })
 
-  test('the cache goes cold, runs on a five-minute clock off a subscription, and hides while working', () => {
-    expect(text(bandLines({ ...VIEW, cacheAt: NOW - 61 * 60_000 })[1])).toContain('cache cold')
-    const api = { ...VIEW.usage!, limits: [] }
-    expect(text(bandLines({ ...VIEW, usage: api, cacheAt: NOW - 270_000 })[1])).toBe('$1.23  │  cache 1m  │  ⏱ 1h12m')
+  test('the cache clock runs to its expiry, naming near it what a cold cache writes again', () => {
+    const cache = (left: number, recacheTokens?: number, ttl: '5m' | '1h' = '1h') => {
+      const cached = { expiresAt: NOW + left * 60_000, ttl, ...(recacheTokens === undefined ? {} : { recacheTokens }) }
+      return text(bandLines({ ...VIEW, usage: { ...VIEW.usage!, limits: [], cache: cached } })[1])
+    }
+    expect(cache(41, 310_000)).toBe('$1.23  │  cache 41m  │  ⏱ 1h12m')
+    expect(cache(12, 310_000)).toBe('$1.23  │  cache 12m  │  ⏱ 1h12m')
+    expect(cache(11, 310_000)).toBe('$1.23  │  cache 11m ↻310k  │  ⏱ 1h12m')
+    expect(cache(3, 310_000, '5m')).toBe('$1.23  │  cache 3m  │  ⏱ 1h12m')
+    expect(cache(0.5, 310_000, '5m')).toBe('$1.23  │  cache 1m ↻310k  │  ⏱ 1h12m')
+    expect(cache(0, 310_000)).toBe('$1.23  │  cache cold ↻310k  │  ⏱ 1h12m')
+    // A compaction leaves the size unknown until the next response.
+    expect(cache(3)).toBe('$1.23  │  cache 3m  │  ⏱ 1h12m')
+    expect(cache(-15)).toBe('$1.23  │  cache cold  │  ⏱ 1h12m')
+  })
+
+  test('no cache figure, no cache element; none while working either', () => {
+    const { cache: _cache, ...uncached } = VIEW.usage!
+    expect(text(bandLines({ ...VIEW, usage: uncached })[1])).not.toContain('cache')
     const working = bandLines({ ...VIEW, turn: { id: 't', startedAt: NOW, tools: 0, edits: 0, files: 0 } })
     expect(text(working[1])).not.toContain('cache')
-    expect(text(bandLines({ ...VIEW, usage: api, cacheTtl: '1h' })[1])).toBe('$1.23  │  cache 41m  │  ⏱ 1h12m')
-  })
-
-  test('the cache TTL is the pinned one, else an hour within a plan and five minutes past it or off one', () => {
-    const plan = (percentUsed: number) => [{ kind: 'five_hour', percentUsed }, { kind: 'seven_day', percentUsed: 12 }]
-    expect(cacheTtlMs(null, plan(34))).toBe(3_600_000)
-    expect(cacheTtlMs(null, plan(100))).toBe(300_000)
-    expect(cacheTtlMs(null, [])).toBe(300_000)
-    expect(cacheTtlMs('5m', plan(34))).toBe(300_000)
-    expect(cacheTtlMs('1h', [])).toBe(3_600_000)
-  })
-
-  test("a pinned TTL follows Claude Code's order: force 5m, the variable, the setting, then enable 1h", () => {
-    expect(pinnedCacheTtl({ force5m: '1', ttl: '1h' }, '1h')).toBe('5m')
-    expect(pinnedCacheTtl({ ttl: '5m' }, '1h')).toBe('5m')
-    expect(pinnedCacheTtl({ ttl: '2h', enable1h: 'true' }, '5m')).toBe('5m')
-    expect(pinnedCacheTtl({ enable1h: '1' }, undefined)).toBe('1h')
-    expect(pinnedCacheTtl({ force5m: '0' }, 7)).toBeNull()
   })
 
   test('working: the band keeps a stuck call; the turn itself goes to the spinner', () => {
@@ -179,10 +198,11 @@ describe('band', () => {
   })
 
   test('auto-compaction shows up only in its last fifth', () => {
-    expect(compactLeft(VIEW.usage, null)).toBeNull()
-    expect(compactLeft(VIEW.usage, 200_000)).toBeNull()
-    expect(text(bandLines({ ...VIEW, compactAt: 50_000 })[0])).toBe('main +184 −37 (6) · Opus5.5 xhigh  │  ctx ▰▰▱▱▱▱▱▱▱▱ 45k/200k 23% +12k · compact in 5k')
-    expect(text(bandLines({ ...VIEW, compactAt: 40_000, compactions: 1 })[0])).toContain('23% +12k · compact due · compacted ×1')
+    const near = (compactAt: number) => ({ ...VIEW.usage!, compactAt })
+    expect(compactLeft(VIEW.usage)).toBeNull()
+    expect(compactLeft(near(200_000))).toBeNull()
+    expect(text(bandLines({ ...VIEW, usage: near(50_000) })[0])).toBe('main +184 −37 (6) · Opus5.5 xhigh  │  ctx ▰▰▱▱▱▱▱▱▱▱ 45k/200k 23% +12k · compact in 5k')
+    expect(text(bandLines({ ...VIEW, usage: near(40_000), compactions: 1 })[0])).toContain('23% +12k · compact due · compacted ×1')
   })
 
   test('the cost is marked when a model in it has no known price', () => {

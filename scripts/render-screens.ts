@@ -41,21 +41,20 @@ const CALM: BandView = {
   usage: {
     startedAt: NOW - 6 * MIN,
     ctxTokens: 48_000,
-    ctxWindow: 1_000_000,
-    ctxPercent: 5,
+    ctxWindow: 400_000,
+    ctxPercent: 12,
+    compactAt: 367_000,
     usd: 0.42,
     limits: [
       { kind: 'five_hour', percentUsed: 3, resetsAt: reset(4 * HOUR + 12 * MIN) },
       { kind: 'seven_day', percentUsed: 4, resetsAt: reset(2 * DAY + 4 * HOUR) },
     ],
+    cache: { expiresAt: NOW + 58 * MIN, ttl: '1h', recacheTokens: 48_000 },
   },
   identity: { model: 'claude-opus-5-5', effort: 'xhigh', branch: 'main', ahead: 0, dirty: 0, added: 0, removed: 0 },
   turn: null,
   ctxDelta: 9_000,
-  cacheAt: NOW - 2 * MIN,
-  cacheTtl: null,
   compactions: 0,
-  compactAt: 967_000,
   warning: null,
   now: NOW,
   width: COLUMNS,
@@ -67,16 +66,16 @@ const EDITING: BandView = {
     ...CALM.usage!,
     startedAt: NOW - 25 * MIN,
     ctxTokens: 258_000,
-    ctxPercent: 26,
+    ctxPercent: 65,
     usd: 6.46,
     limits: [
       { kind: 'five_hour', percentUsed: 34, resetsAt: reset(3 * HOUR + 11 * MIN) },
       { kind: 'seven_day', percentUsed: 4, resetsAt: reset(2 * DAY + 4 * HOUR) },
     ],
+    cache: { expiresAt: NOW + 41 * MIN, ttl: '1h', recacheTokens: 258_000 },
   },
   identity: { ...CALM.identity, branch: 'feat/session-cache', ahead: 2, dirty: 6, added: 184, removed: 37 },
   ctxDelta: 12_000,
-  cacheAt: NOW - 19 * MIN,
 }
 
 const TURN = { id: 't', startedAt: NOW - 134_000, tools: 23, edits: 5, files: 3 }
@@ -106,10 +105,10 @@ const SCENARIOS: { caption: string; rows: Row[] }[] = [
     rows: [spinnerRow(WORKING, 'Flambéing', '(2m 14s, 12.4k tokens)'), { blank: true }, ...band(WORKING)],
   },
   {
-    caption: 'До автосжатия осталось 137k токенов, контекст уже сжимался один раз',
+    caption: 'До автосжатия осталось 37k токенов, контекст уже сжимался один раз',
     rows: band({
       ...EDITING,
-      usage: { ...EDITING.usage!, startedAt: NOW - 3 * HOUR - 40 * MIN, ctxTokens: 830_000, ctxPercent: 83, usd: 41.2 },
+      usage: { ...EDITING.usage!, startedAt: NOW - 3 * HOUR - 40 * MIN, ctxTokens: 330_000, ctxPercent: 83, usd: 41.2 },
       ctxDelta: 41_000,
       compactions: 1,
     }),
@@ -130,8 +129,15 @@ const SCENARIOS: { caption: string; rows: Row[] }[] = [
     }),
   },
   {
-    caption: 'Перерыв больше часа: кэш остыл, следующий запрос запишет контекст в кэш заново',
-    rows: band({ ...EDITING, usage: { ...EDITING.usage!, startedAt: NOW - 2 * HOUR - 10 * MIN }, cacheAt: NOW - 75 * MIN }),
+    caption: 'Перерыв больше часа: кэш остыл, следующий запрос запишет в него 258k токенов заново',
+    rows: band({
+      ...EDITING,
+      usage: {
+        ...EDITING.usage!,
+        startedAt: NOW - 2 * HOUR - 10 * MIN,
+        cache: { ...EDITING.usage!.cache!, expiresAt: NOW - 15 * MIN },
+      },
+    }),
   },
   {
     caption: 'Одна и та же команда падает третий раз подряд',
@@ -142,13 +148,19 @@ const SCENARIOS: { caption: string; rows: Row[] }[] = [
     ],
   },
   {
-    caption: 'API-ключ без подписки: лимитов нет, кэш живёт 5 минут',
+    caption: 'API-ключ без подписки: лимитов нет, кэш живёт 5 минут и вот-вот остынет',
     rows: band({
       ...CALM,
-      usage: { ...CALM.usage!, startedAt: NOW - 14 * MIN, ctxTokens: 61_000, ctxWindow: 200_000, ctxPercent: 31, usd: 2.17, limits: [] },
+      usage: {
+        ...CALM.usage!,
+        startedAt: NOW - 14 * MIN,
+        ctxTokens: 61_000,
+        ctxPercent: 15,
+        usd: 2.17,
+        limits: [],
+        cache: { expiresAt: NOW + 0.5 * MIN, ttl: '5m', recacheTokens: 61_000 },
+      },
       identity: { ...CALM.identity, model: 'claude-sonnet-5-5', effort: 'high' },
-      cacheAt: NOW - 4.5 * MIN,
-      compactAt: null,
     }),
   },
   {

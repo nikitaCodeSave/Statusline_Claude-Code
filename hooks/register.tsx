@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, SessionRateLimit, ToolCallInput, ToolCallResult } from 'claude-code'
+import type { EngineInterface, Register, ToolCallInput, ToolCallResult } from 'claude-code'
 
 import {
   bandLines,
@@ -11,11 +11,11 @@ import {
   fmtReset,
   limitLabel,
   parseShortstat,
-  pinnedCacheTtl,
   spinnerSuffix,
   toUsage,
 } from './format'
 import type { Seg } from './format'
+import type { LooplineUsage } from '../types'
 
 const CONTEXT_MARKS = [70, 85]
 const LIMIT_MARKS = [80, 95]
@@ -40,10 +40,7 @@ const identityAtom = atom({ plugin: 'loopline', key: 'identity' } as const, {
 const turnAtom = atom({ plugin: 'loopline', key: 'turn' } as const, null)
 const warningAtom = atom({ plugin: 'loopline', key: 'warning' } as const, null)
 const ctxDeltaAtom = atom({ plugin: 'loopline', key: 'ctxDelta' } as const, null)
-const cacheAtom = atom({ plugin: 'loopline', key: 'cacheAt' } as const, null)
-const cacheTtlAtom = atom({ plugin: 'loopline', key: 'cacheTtl' } as const, null)
 const compactionsAtom = atom({ plugin: 'loopline', key: 'compactions' } as const, 0)
-const compactAtAtom = atom({ plugin: 'loopline', key: 'compactAt' } as const, null)
 
 // Bookkeeping a reload starts over, which costs at most a repeated alert. Drawing reads only
 // `subagents`, which the subagents' next requests fill again.
@@ -105,8 +102,7 @@ export const register: Register = (on, options) => {
   })
 
   // Each model request names its model and effort, a fallback's included; before the first there
-  // is no effort to show. A response that reports cache tokens restarts the prompt cache's clock,
-  // and one without (caching off, or cut by a gateway) stops it.
+  // is no effort to show.
   on('turn.step', async function* ($, e, next) {
     if (e.agentId !== undefined) {
       subagents.add(e.agentId)
@@ -118,13 +114,7 @@ export const register: Register = (on, options) => {
       modelSeen = seen
       await update($, identityAtom, id => ({ ...id, model: e.model, effort }))
     }
-    const result = yield* next(e)
-    if (result.usage !== null) {
-      const isCached = result.usage.cache_read_input_tokens + result.usage.cache_creation_input_tokens > 0
-      const now = await $.clock.now()
-      await update($, cacheAtom, () => (isCached ? now : null))
-    }
-    return result
+    return yield* next(e)
   })
 
   on('tool.call', async ($, e, next) => {
@@ -140,10 +130,8 @@ export const register: Register = (on, options) => {
   })
 
   on('session.measure', async ($, e, next) => {
-    const prev = await read($, usageAtom)
-    const startedAt = prev?.startedAt ?? (await $.session.usage()).startedAt
-    await update($, usageAtom, () => toUsage(startedAt, e.context, e.rateLimits, e.cost))
-    await alertThresholds($, e.context.percent, e.rateLimits)
+    // The event carries no breakdown, so no auto-compact window to measure the context against.
+    await refreshUsage($)
     return next(e)
   })
 
@@ -154,10 +142,7 @@ export const register: Register = (on, options) => {
       identity: await read($, identityAtom),
       turn: await read($, turnAtom),
       ctxDelta: await read($, ctxDeltaAtom),
-      cacheAt: await read($, cacheAtom),
-      cacheTtl: await read($, cacheTtlAtom),
       compactions: await read($, compactionsAtom),
-      compactAt: await read($, compactAtAtom),
       warning: await read($, warningAtom),
       now: await $.clock.now(),
       width: e.props.bodyColumns,
@@ -213,39 +198,20 @@ async function refreshAll($: EngineInterface): Promise<void> {
   await refreshUsage($)
   const model = await $.session.model()
   await update($, identityAtom, id => ({ ...id, model: id.model ?? model }))
-  const env = {
-    force5m: await $.env.get('FORCE_PROMPT_CACHING_5M'),
-    ttl: await $.env.get('CLAUDE_CODE_PROMPT_CACHE_TTL'),
-    enable1h: await $.env.get('ENABLE_PROMPT_CACHING_1H'),
-  }
-  // One key alone: the merged settings also carry `env`, which can hold secrets.
-  const ttl = pinnedCacheTtl(env, await $.settings.read({ key: 'promptCacheTtl' }))
-  await update($, cacheTtlAtom, () => ttl)
-  await refreshCompactAt($)
   await refreshCompactions($)
   await refreshGit($, await $.clock.now())
 }
 
 /**
- * The status line's figures, read afresh (the call is free). session.measure brings them only after a
- * turn, so this keeps the band right after a /compact between turns and live through a long turn.
+ * The session's figures, read afresh. session.measure tells of them only after a turn, so this keeps the
+ * band right after a /compact between turns and live through a long turn. The `summary` breakdown is a
+ * local estimate of a few milliseconds that sends no request.
  */
-async function refreshUsage($: EngineInterface): Promise<void> {
-  const usage = await $.session.usage()
-  await update($, usageAtom, () => toUsage(usage.startedAt, usage.context, usage.rateLimits, usage.cost))
-  await alertThresholds($, usage.context.percent, usage.rateLimits)
-}
-
-/**
- * Where auto-compaction runs: from the local /context estimate, which sends no request. Only a session
- * with a compaction window compacts there; on the model's own limit (`auto`) the engine compacts once a
- * request no longer fits, so the band has no point to count down to.
- */
-async function refreshCompactAt($: EngineInterface): Promise<void> {
-  const { breakdown } = (await $.session.usage({ breakdown: 'summary' })).context
-  const hasWindow = breakdown?.isAutoCompactEnabled === true && breakdown.autocompactSource !== 'auto'
-  const at = hasWindow ? breakdown.autoCompactThreshold ?? null : null
-  await update($, compactAtAtom, () => at)
+async function refreshUsage($: EngineInterface): Promise<LooplineUsage> {
+  const usage = toUsage(await $.session.usage({ breakdown: 'summary' }))
+  await update($, usageAtom, () => usage)
+  await alertThresholds($, usage)
+  return usage
 }
 
 /**
@@ -374,26 +340,18 @@ async function recordCall($: EngineInterface, e: ToolCallInput, ran: ToolCallRes
 
 async function finishTurn($: EngineInterface): Promise<void> {
   const turn = await read($, turnAtom)
-  const usage = await $.session.usage()
-  const tokens = usage.context.tokens
+  const tokens = (await refreshUsage($)).ctxTokens
   const start = turn?.ctxAtStart
   await update($, ctxDeltaAtom, () => (start !== undefined && tokens !== undefined ? tokens - start : null))
   await update($, turnAtom, () => null)
-  await update($, usageAtom, () => toUsage(usage.startedAt, usage.context, usage.rateLimits, usage.cost))
-  const now = await $.clock.now()
-  await refreshCompactAt($)
-  await refreshGit($, now)
+  await refreshGit($, await $.clock.now())
 }
 
 /**
  * One toast for every mark one reading crossed: a newer toast can take the place of one still showing,
  * so two at once would leave only the last.
  */
-async function alertThresholds(
-  $: EngineInterface,
-  ctxPercent: number | undefined,
-  limits: readonly SessionRateLimit[],
-): Promise<void> {
+async function alertThresholds($: EngineInterface, { ctxPercent, limits }: LooplineUsage): Promise<void> {
   const notes: string[] = []
   if (ctxPercent !== undefined) {
     const mark = crossed(ctxSeen ?? 0, ctxPercent, CONTEXT_MARKS)

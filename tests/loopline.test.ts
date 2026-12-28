@@ -1,6 +1,6 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { ContextWindowSource, On, ProcessRunResult, RenderSurface, SessionMeasureInput, SessionUsage, TurnUsage } from 'claude-code'
+import type { ContextWindowSource, On, ProcessRunResult, RenderSurface, SessionUsage } from 'claude-code'
 
 const NOW = Date.parse('2026-10-06T12:00:00Z')
 const SURFACES = ['terminal', 'desktop'] as const
@@ -22,7 +22,6 @@ function ran(stdout: string, exitCode = 0): ProcessRunResult {
 function host(on: On) {
   // Session s1's transcript: its path, as `$.session.info()` names it, and its text (ASCII, so a byte a character).
   const transcript = { id: 's1', path: '/home/u/.claude/projects/-home-u-shop/s1.jsonl', text: LINE }
-  mock.env(on, {})
   on('session.id', () => ({ value: transcript.id }))
   on('session.info', () => ({ value: { transcriptPath: transcript.path } as never }))
   on('fs.stat', ($, e) => (e.path === transcript.path
@@ -42,6 +41,7 @@ function host(on: On) {
       context: { window: 200_000, tokens: 50_000, percent: 25 },
       rateLimits: [{ kind: 'five_hour', percentUsed: 3, resetsAt: '2026-10-06T15:00:00Z' }],
       cost: { usd: 0.25 },
+      promptCache: { isWarm: true, expiresAt: NOW + 60 * 60_000, ttl: '1h', recacheTokens: 50_000 },
     },
   }
   const seen = { toasts: [] as string[], commands: [] as string[], runs: 0 }
@@ -69,27 +69,29 @@ function host(on: On) {
     seen.toasts.push(e.text)
     return { value: undefined }
   })
-  const compactAt: { value: number | null; source: ContextWindowSource } = { value: null, source: 'env' }
-  // The breakdown is the engine's long /context shape; the mod reads its three auto-compact fields.
+  // Auto-compaction as the breakdown tells it; without a window of its own, the model's.
+  const compact: { at: number; source: ContextWindowSource; window?: number } = { at: 167_000, source: 'auto' }
+  // The breakdown is the engine's long /context shape; the mod reads its four auto-compact fields.
   on('session.usage', ($, e) => ({
-    value: e.breakdown === undefined || compactAt.value === null
+    value: e.breakdown === undefined
       ? usage.value
       : {
           ...usage.value,
           context: {
             ...usage.value.context,
-            breakdown: { isAutoCompactEnabled: true, autoCompactThreshold: compactAt.value, autocompactSource: compactAt.source } as never,
+            breakdown: {
+              isAutoCompactEnabled: true,
+              rawMaxTokens: compact.window ?? usage.value.context.window,
+              autoCompactThreshold: compact.at,
+              autocompactSource: compact.source,
+            } as never,
           },
         },
   }))
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
-  on('settings.read', () => ({ value: undefined }))
-  // Beneath the mod, the model: each request is answered at once, reporting `answer.usage`.
-  const answer: { usage: TurnUsage | null } = {
-    usage: { model: 'claude-opus-5-5', input_tokens: 900, output_tokens: 300, cache_read_input_tokens: 48_000, cache_creation_input_tokens: 2_000 },
-  }
+  // Beneath the mod, the model: each request is answered at once.
   on('turn.step', async function* (_$, e) {
-    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn' as const, usage: answer.usage }
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn' as const, usage: null }
   })
   on('tool.call', ($, e) => (e.tool === 'Bash' && e.command === 'npm test'
     ? { isError: true, result: 'exit 1', text: 'Exit code 1' }
@@ -99,7 +101,7 @@ function host(on: On) {
     const { Text } = $.ui.resolve(e)
     return Text({ children: [e.props.word + e.props.suffix] })
   })
-  return { usage, seen, compactAt, transcript, reads, answer, git }
+  return { usage, seen, compact, transcript, reads, git }
 }
 
 const SPINNER = { plugin: 'loopline', component: 'Spinner', props: { word: 'Thinking', message: null, suffix: '…', mode: 'tool-use' } } as const
@@ -127,7 +129,7 @@ async function bandHas($: Engine, pattern: RegExp, surface: RenderSurface = 'ter
 }
 
 describe('a turn in the agent loop', () => {
-  test('counts the turn live, then leaves the growth and the cache clock behind', async ($, on) => {
+  test('counts the turn live, then leaves the growth and the cache clock to see', async ($, on) => {
     const clock = mock.clock(on, { now: NOW })
     const { usage, seen } = host(on)
     await start($)
@@ -152,7 +154,11 @@ describe('a turn in the agent loop', () => {
       await band.unmount()
     }
 
-    usage.value = { ...usage.value, context: { window: 200_000, tokens: 62_000, percent: 31 } }
+    usage.value = {
+      ...usage.value,
+      context: { window: 200_000, tokens: 62_000, percent: 31 },
+      promptCache: { isWarm: true, expiresAt: NOW + 75_000 + 60 * 60_000, ttl: '1h', recacheTokens: 62_000 },
+    }
     await request($)
     await $.turn.complete({ answer: 'done', durationMs: 80_000, isAborted: false, turnId: 't1', reason: 'answer' })
 
@@ -163,7 +169,7 @@ describe('a turn in the agent loop', () => {
     expect(await bandHas($, /cache 60m/)).toBeDefined()
 
     await clock.advance(61 * 60_000)
-    expect(await bandHas($, /cache cold/)).toBeDefined()
+    expect(await bandHas($, /cache cold ↻62k/)).toBeDefined()
     expect(await bandHas($, /⏱ 1h12m/)).toBeDefined()
     expect(seen.commands).toEqual([])
   })
@@ -208,16 +214,18 @@ describe('a turn in the agent loop', () => {
     await start($)
     await request($, 'claude-sonnet-5-5', 'high')
     expect(await bandHas($, /Sonnet5\.5 high/)).toBeDefined()
-    expect(await bandHas($, /cache 60m/)).toBeDefined()
   })
 
-  test('a response that reports no cache tokens stops the cache clock', async ($, on) => {
-    mock.clock(on, { now: NOW })
-    const { answer } = host(on)
+  test("the cache clock is the engine's: it moves at the next poll, and is gone when nothing is cached", async ($, on) => {
+    const clock = mock.clock(on, { now: NOW })
+    const { usage } = host(on)
     await start($)
-    await request($)
-    answer.usage = { model: 'claude-opus-5-5', input_tokens: 50_000, output_tokens: 300, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
-    await request($)
+    expect(await bandHas($, /cache 60m/)).toBeDefined()
+    usage.value = { ...usage.value, promptCache: { isWarm: true, expiresAt: NOW + 5_000 + 30_000, ttl: '5m', recacheTokens: 50_000 } }
+    await clock.advance(5_000)
+    expect(await bandHas($, /cache 1m ↻50k/)).toBeDefined()
+    usage.value = { ...usage.value, promptCache: { isWarm: false, ttl: '5m' } }
+    await clock.advance(5_000)
     expect(await bandHas($, /cache/)).toBeUndefined()
   })
 
@@ -287,18 +295,33 @@ describe('the branch', () => {
 describe('compaction', () => {
   test('the headroom to auto-compaction shows once it is close', async ($, on) => {
     mock.clock(on, { now: NOW })
-    const { usage, compactAt } = host(on)
-    compactAt.value = 60_000
+    const { usage, compact } = host(on)
+    compact.at = 60_000
+    compact.source = 'settings'
     usage.value = { ...usage.value, context: { window: 200_000, tokens: 52_000, percent: 26 } }
     await start($)
     expect(await bandHas($, /26% · compact in 8k/)).toBeDefined()
   })
 
+  test("the context is measured against the auto-compact window, not the model's, and follows a new one", async ($, on) => {
+    const clock = mock.clock(on, { now: NOW })
+    const { usage, compact, seen } = host(on)
+    Object.assign(compact, { at: 367_000, source: 'experiment', window: 400_000 })
+    usage.value = { ...usage.value, context: { window: 1_000_000, tokens: 300_000, percent: 30 } }
+    await start($)
+    expect(await bandHas($, /300k\/400k 75%/)).toBeDefined()
+    expect(seen.toasts).toEqual(['Context is 75% full. Consider /compact.'])
+
+    // /autocompact 1m between turns: no event says so.
+    Object.assign(compact, { at: 967_000, source: 'settings', window: 1_000_000 })
+    await clock.advance(5_000)
+    expect(await bandHas($, /300k\/1m 30%/)).toBeDefined()
+  })
+
   test("on the model's own limit there is no countdown: the engine compacts only once a request no longer fits", async ($, on) => {
     mock.clock(on, { now: NOW })
-    const { usage, compactAt } = host(on)
-    compactAt.value = 60_000
-    compactAt.source = 'auto'
+    const { usage, compact } = host(on)
+    compact.at = 60_000
     usage.value = { ...usage.value, context: { window: 200_000, tokens: 52_000, percent: 26 } }
     await start($)
     expect(await bandHas($, /compact (in|due)/)).toBeUndefined()
@@ -381,7 +404,7 @@ describe('another session in place', () => {
     const { usage, transcript } = host(on)
     await start($)
     transcript.id = 's2'
-    usage.value = { ...usage.value, context: { window: 200_000, tokens: 9_000, percent: 4 } }
+    usage.value = { ...usage.value, context: { window: 200_000, tokens: 8_000, percent: 4 } }
     await clock.advance(5_000)
     expect(await bandHas($, /4%/)).toBeDefined()
     expect(await bandHas($, /Opus5\.5/)).toBeDefined()
@@ -421,16 +444,13 @@ describe('a session with nowhere to draw', () => {
 describe('measurements', () => {
   test('alerts once past a mark, every mark a reading crossed in one toast, and the band shows the pace', async ($, on) => {
     mock.clock(on, { now: NOW })
-    const { seen } = host(on)
+    const { usage, seen } = host(on)
     await start($)
-    const measure: SessionMeasureInput = {
-      context: { window: 200_000, tokens: 172_000, percent: 86 },
-      rateLimits: [{ kind: 'five_hour', percentUsed: 96, resetsAt: '2026-10-06T14:00:00Z' }],
-      cost: { usd: 2 },
-      changed: ['context', 'rateLimits', 'cost'],
-    }
-    await $.session.measure(measure)
-    await $.session.measure({ ...measure, changed: ['cost'] })
+    const context = { window: 200_000, tokens: 172_000, percent: 86 }
+    const rateLimits = [{ kind: 'five_hour', percentUsed: 96, resetsAt: '2026-10-06T14:00:00Z' }]
+    usage.value = { startedAt: usage.value.startedAt, context, rateLimits, cost: { usd: 2 } }
+    await $.session.measure({ context, rateLimits, cost: { usd: 2 }, changed: ['context', 'rateLimits', 'cost'] })
+    await $.session.measure({ context, rateLimits, cost: { usd: 2 }, changed: ['cost'] })
 
     expect(seen.toasts).toEqual(['Context is 86% full. Consider /compact. 5h limit at 96%, resets in 2h0m.'])
     expect(await bandHas($, /ctx ▰▰▰▰▰▰▰▰▰▱ 172k\/200k 86%/)).toBeDefined()

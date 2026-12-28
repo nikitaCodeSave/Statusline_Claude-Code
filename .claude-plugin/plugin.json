@@ -1,6 +1,6 @@
 {
   "name": "loopline",
-  "version": "1.0.12",
+  "version": "1.0.13",
   "description": "Status band above the prompt with Claude Code session state: model and effort, unpushed commits and uncommitted diff, context with growth and compactions, cost, rate-limit pace, prompt-cache clock, live turn counters and a stuck-call warning",
   "author": {
     "name": "nikitaCodeSave"
